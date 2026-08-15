@@ -38,40 +38,41 @@ def test_cellpar_stats_keys_and_values():
     assert abs(mean - 4.0) < 0.01 and err < 0.01
 
 
-def test_block_average_excludes_noisy_levels():
-    """Verify that levels with < 32 blocks are excluded from max selection."""
-    rng = np.random.default_rng(42)
-    x = rng.normal(size=64)
+def test_block_average_short_series_l16_exceeds_naive():
+    """Short series (L=16) must return error > naive value for AR(1) data."""
+    x = ar1(0.9, 16, seed=42)
     mean, err = block_average(x)
-
-    # Manually compute what the result should be
-    errors_manual = []
-    data = x.copy()
-    while len(data) >= 8:
-        errors_manual.append((len(data), data.std(ddof=1) / np.sqrt(len(data))))
-        n = len(data) // 2
-        data = 0.5 * (data[: 2 * n : 2] + data[1: 2 * n : 2])
-
-    # Extract eligible levels (>= 32 blocks)
-    eligible_errs = [e for n, e in errors_manual if n >= 32]
-    if eligible_errs:
-        expected_err = max(eligible_errs)
-    else:
-        expected_err = errors_manual[0][1]
-
-    assert abs(err - expected_err) < 1e-10
+    naive = x.std(ddof=1) / np.sqrt(len(x))
+    # With autocorrelation, blocking should inflate error above naive
+    assert err > naive, f"Short series regression: err={err:.6f} not > naive={naive:.6f}"
 
 
-def test_block_average_ar1_respects_plateau():
-    """Verify block averaging respects >= 32 block cutoff."""
+def test_block_average_short_series_l24_exceeds_naive():
+    """Short series (L=24) must return error > naive value for AR(1) data."""
+    x = ar1(0.9, 24, seed=42)
+    mean, err = block_average(x)
+    naive = x.std(ddof=1) / np.sqrt(len(x))
+    assert err > naive, f"Short series regression: err={err:.6f} not > naive={naive:.6f}"
+
+
+def test_block_average_short_series_l31_exceeds_naive():
+    """Short series (L=31) must return error > naive value for AR(1) data."""
+    x = ar1(0.9, 31, seed=42)
+    mean, err = block_average(x)
+    naive = x.std(ddof=1) / np.sqrt(len(x))
+    assert err > naive, f"Short series regression: err={err:.6f} not > naive={naive:.6f}"
+
+
+def test_block_average_ar1_detects_plateau():
+    """AR(1) data should land on plateau, not on noisy tail."""
     x = ar1(0.9, 20000, seed=1)
     mean, err = block_average(x)
 
     naive = x.std(ddof=1) / np.sqrt(len(x))
     true = naive * np.sqrt((1 + 0.9) / (1 - 0.9))
 
-    # Should detect correlation strongly
+    # Should detect correlation
     assert err > 2.0 * naive
-    # With >= 32 block cutoff, should be better than naive, within theoretical range
-    # (slightly tighter than original 0.4-2.5 range to confirm filtering helps)
-    assert 0.35 * true < err < 1.2 * true
+    # Should land on actual plateau (~0.0646), not noise outlier (0.0781)
+    # Expected plateau detection at n=312 level (ratio ~0.936x theory)
+    assert 0.85 * true < err < 1.0 * true

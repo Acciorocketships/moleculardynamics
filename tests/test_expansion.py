@@ -6,18 +6,6 @@ from xtal.analysis.expansion import fit_alpha, thermal_expansion, ExpansionResul
 from xtal.guards import GuardConfig
 from xtal.results import RunDir, Trajectory
 
-# Calibration issue (same pre-existing, already-diagnosed problem documented
-# at the top of tests/test_dynamics.py as _BULK_CU_GUARD and reused verbatim
-# in tests/test_npt.py): the default coordination guard counts METAL-METAL
-# contacts, so on bulk Cu ordinary thermal vibration nudges a second-shell
-# neighbour past its 1.25x-covalent-radius cutoff and trips it -- during
-# warmup, regardless of ensemble, on ~64% of individual steps for fcc Cu at
-# 300 K. Unrelated to thermal_expansion() itself; this override only
-# silences that known false positive on this project's own bulk-metal test
-# fixture, locally and per-call, exactly like the two existing precedents.
-# xtal/guards.py is untouched and no guard default changes.
-_BULK_CU_GUARD = GuardConfig(modes={"coordination": "off"})
-
 
 def test_fit_alpha_recovers_known_slope():
     Ts = np.array([100.0, 200.0, 300.0, 400.0, 500.0])
@@ -43,7 +31,7 @@ def test_thermal_expansion_chain_completes(cu):
     res = thermal_expansion(
         cu, "emt", temperatures=(200.0, 400.0),
         md_kwargs=dict(ensemble="NVT", steps=200, warmup_steps=100,
-                       sample_interval=50, seed=6, guard_config=_BULK_CU_GUARD))
+                       sample_interval=50, seed=6))
     assert isinstance(res, ExpansionResult)
     assert res.failure is None
     assert set(res.stats) == {200.0, 400.0}
@@ -86,8 +74,7 @@ def test_thermal_expansion_partial_on_failure(cu):
         cu, "emt", temperatures=(200.0, 300.0, 400.0),
         md_kwargs=dict(ensemble="NPT", steps=200, warmup_steps=50,
                        sample_interval=50, seed=6, bulk_modulus_guess=140.0,
-                       guard_config=GuardConfig(volume_drift=1e-12,
-                                                modes={"coordination": "off"})))
+                       guard_config=GuardConfig(volume_drift=1e-12)))
     assert res.failure is not None
     assert res.failure.guard == "volume_drift"
     assert len(res.stats) < 3
@@ -107,8 +94,7 @@ def test_thermal_expansion_full_chain_populates_fit(cu):
     res = thermal_expansion(
         cu, "emt", temperatures=(200.0, 300.0, 400.0),
         md_kwargs=dict(ensemble="NPT", steps=100, warmup_steps=50,
-                       sample_interval=1, seed=7, bulk_modulus_guess=140.0,
-                       guard_config=_BULK_CU_GUARD))
+                       sample_interval=1, seed=7, bulk_modulus_guess=140.0))
     assert res.failure is None, getattr(res.failure, "message", None)
     assert set(res.stats) == {200.0, 300.0, 400.0}
     # >=3 valid points => the fit actually ran, for every axis + volume.

@@ -6,21 +6,6 @@ from xtal.dynamics import md
 from xtal.guards import GuardConfig
 from xtal.relax import relax
 
-# Same pre-existing, already-diagnosed calibration issue documented at the
-# top of test_dynamics.py (_BULK_CU_GUARD there): the default coordination
-# guard counts METAL-METAL contacts, so on bulk Cu ordinary thermal
-# vibration nudges a second-shell neighbour past its 1.25x-covalent-radius
-# cutoff and trips it. This is unrelated to NPT -- reproduced here with
-# guard on: seed=9 trips at step 200 (the LAST step of Langevin NVT
-# *warmup*, stage 0, before NPT production is ever reached: atom 35,
-# coordination 12->13) and seed=4 trips at step 100 (same story, atom 34).
-# NPT can only make this worse (the cell -- and so interatomic distances --
-# fluctuates more under a barostat than under fixed-cell warmup), so this
-# override is applied uniformly to isolate what these tests actually probe:
-# flexible-cell NPT correctness, not this guard's known blindness to bulk
-# metallic bonding.
-_BULK_CU_GUARD = GuardConfig(modes={"coordination": "off"})
-
 
 def test_npt_runs_on_triclinic_cell(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
@@ -32,8 +17,7 @@ def test_npt_runs_on_triclinic_cell(tmp_path, monkeypatch):
     # Suite runtime is a real cost paid by every later task.
     t = md(r, "emt", ensemble="NPT", T=300.0, P=0.0, steps=300,
            warmup_steps=100, sample_interval=100, seed=9,
-           bulk_modulus_guess=140.0,  # Cu is stiff
-           guard_config=_BULK_CU_GUARD)
+           bulk_modulus_guess=140.0)  # Cu is stiff
     assert t.ok, getattr(t, "message", "")
     prod = t.scalars[t.scalars["stage"] == 1]
     v0 = prod["vol_A3"][0]
@@ -47,8 +31,7 @@ def test_npt_frames_stay_in_user_orientation(tmp_path, monkeypatch):
     primitive = bulk("Cu", "fcc", a=3.6).repeat((3, 3, 3))
     r = relax(primitive, "emt")
     t = md(r, "emt", ensemble="NPT", T=200.0, steps=300, warmup_steps=100,
-           sample_interval=100, seed=2, bulk_modulus_guess=140.0,
-           guard_config=_BULK_CU_GUARD)
+           sample_interval=100, seed=2, bulk_modulus_guess=140.0)
     assert t.ok
     last = t.last_atoms()
     # user orientation = standard lower-triangular, NOT NPT's upper-triangular
@@ -69,8 +52,7 @@ def test_npt_cell_actually_fluctuates(tmp_path, monkeypatch):
     cubic = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((3, 3, 3))
     r = relax(cubic, "emt")
     t = md(r, "emt", ensemble="NPT", T=400.0, steps=600, warmup_steps=100,
-           sample_interval=100, seed=4, bulk_modulus_guess=140.0,
-           guard_config=_BULK_CU_GUARD)
+           sample_interval=100, seed=4, bulk_modulus_guess=140.0)
     assert t.ok
     prod = t.scalars[t.scalars["stage"] == 1]
     assert prod["a"].std() > 1e-4   # the barostat is alive
@@ -111,8 +93,7 @@ def test_npt_preserves_axis_identity_on_low_symmetry_cell(tmp_path, monkeypatch)
     assert np.allclose(input_cellpar, target_cellpar)  # sanity: cell truly untouched
 
     t = md(r, "emt", ensemble="NPT", T=300.0, steps=300, warmup_steps=100,
-           sample_interval=100, seed=3, bulk_modulus_guess=140.0,
-           guard_config=_BULK_CU_GUARD)
+           sample_interval=100, seed=3, bulk_modulus_guess=140.0)
     assert t.ok, getattr(t, "message", "")
     prod = t.scalars[t.scalars["stage"] == 1]
     first = prod[0]
@@ -154,7 +135,7 @@ def test_npt_runfailure_atoms_reflects_offending_frame(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cubic = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((3, 3, 3))
     r = relax(cubic, "emt")
-    tight = GuardConfig(volume_drift=0.001, modes={"coordination": "off"})
+    tight = GuardConfig(volume_drift=0.001)
     out = md(r, "emt", ensemble="NPT", T=800.0, steps=200, warmup_steps=0,
              sample_interval=20, seed=1, bulk_modulus_guess=140.0,
              guard_config=tight, name="i1_npt_test")
@@ -190,5 +171,5 @@ def test_npt_com_drift_guard_is_inert(tmp_path, monkeypatch):
     drifting.set_velocities(v)
     out = md(drifting, "emt", ensemble="NPT", T=300.0, steps=100,
              warmup_steps=0, sample_interval=50, seed=1, init_velocities=False,
-             bulk_modulus_guess=140.0, guard_config=_BULK_CU_GUARD)
+             bulk_modulus_guess=140.0)
     assert out.ok   # NOT com_drift -- ASE zeroed the drift before this guard could see it

@@ -8,23 +8,28 @@ from xtal.dynamics import md
 from xtal.guards import GuardConfig
 from xtal.relax import relax
 
-# Calibration issue (review round 1, deferred as its own follow-up task,
-# NOT fixed here and guards.py is untouched): the default coordination
-# guard (1.25x covalent-radius cutoff, "fail") trips on ~64% of individual
-# thermal-MD steps for bulk fcc Cu at 300 K -- ordinary vibration nudges a
-# *second-shell* neighbour a few hundredths of an Angstrom past the cutoff.
-# The guard's real target (metal-ligand bonding in coordination compounds)
-# is unaffected; this override only silences the false positive on this
-# project's own bulk-metal test fixture, locally and explicitly, and
-# changes nothing for real callers of md().
-_BULK_CU_GUARD = GuardConfig(modes={"coordination": "off"})
-
 
 def short_md(atoms, **kw):
     defaults = dict(ensemble="NVT", T=300.0, steps=300, warmup_steps=100,
-                    sample_interval=50, seed=11, guard_config=_BULK_CU_GUARD)
+                    sample_interval=50, seed=11)
     defaults.update(kw)
     return md(atoms, "emt", **defaults)
+
+
+def test_coordination_guard_armed_survives_full_run(cu):
+    """The measured false positive this task fixes: with the coordination
+    guard fully armed at its 'fail' default (no override), an ordinary NVT
+    run on bulk fcc Cu at 300 K must complete rather than spuriously trip.
+    Before the fix this guard fired on ~64% of individual thermal-vibration
+    steps for this exact fixture. Asserting merely "no exception" would be
+    too weak -- guard trips are RETURNED, never raised -- so t.ok (and the
+    "completed" status) is the actual proof the run reached its end
+    uninterrupted rather than being cut short by a guard trip.
+    """
+    t = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=300,
+           warmup_steps=100, sample_interval=50, seed=11)
+    assert t.ok, getattr(t, "message", "")
+    assert t.summary["status"] == "completed"
 
 
 def test_nvt_runs_and_logs(cu):
@@ -69,8 +74,7 @@ def test_com_guard_trips_on_bulk_drift(cu):
 
 def test_walltime_stops_gracefully(cu):
     t = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=100_000,
-           warmup_steps=0, sample_interval=100, seed=5, max_walltime=1.0,
-           guard_config=_BULK_CU_GUARD)
+           warmup_steps=0, sample_interval=100, seed=5, max_walltime=1.0)
     assert t.ok
     assert t.summary["stopped_reason"] == "walltime"
     assert len(t.scalars) < 100_000
@@ -142,8 +146,7 @@ def test_scalars_survive_unexpected_exception(cu):
     """
     with pytest.raises(TypeError):
         md(cu, "emt", ensemble="NPT", steps=1, warmup_steps=50,
-           sample_interval=1000, bulk_modulus_guess=None,
-           guard_config=_BULK_CU_GUARD, name="i1test")
+           sample_interval=1000, bulk_modulus_guess=None, name="i1test")
     run_dirs = sorted(Path("runs").glob("i1test-*"))
     assert run_dirs, "run directory should have been created"
     lines = (run_dirs[-1] / "scalars.csv").read_text().splitlines()
@@ -207,8 +210,7 @@ def test_stale_fixcom_does_not_survive_into_next_call(cu):
     at all).
     """
     out1 = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=50,
-              warmup_steps=0, sample_interval=50, seed=1,
-              guard_config=_BULK_CU_GUARD, name="leak1")
+              warmup_steps=0, sample_interval=50, seed=1, name="leak1")
     assert out1.ok
     last1 = out1.last_atoms()
     v = np.zeros((len(last1), 3))
@@ -216,7 +218,7 @@ def test_stale_fixcom_does_not_survive_into_next_call(cu):
     last1.set_velocities(v)
     out2 = md(last1, "emt", ensemble="NVE", T=300.0, steps=200,
               warmup_steps=0, sample_interval=50, seed=1, init_velocities=False,
-              guard_config=_BULK_CU_GUARD, name="leak2")
+              name="leak2")
     assert not out2.ok and out2.guard == "com_drift"
 
 

@@ -34,6 +34,9 @@ class GuardConfig:
     skew_low: float = 40.0              # degrees
     skew_high: float = 140.0
     coordination_factor: float = 1.25   # x sum covalent radii = bonded
+    coordination_persistence: int = 2   # consecutive check_frame calls a
+                                         # coordination change must survive
+                                         # before it is reported
     modes: dict = field(default_factory=dict)  # guard -> fail|warn|off
 
 
@@ -49,6 +52,7 @@ class GuardEngine:
         self._last_epot: Optional[float] = None
         self._natoms = len(atoms0)
         self._ref_coord = self._coordination(atoms0)
+        self._coord_streak: dict[int, int] = {}
 
     # -- helpers ------------------------------------------------------------
     def _mode(self, guard: str) -> str:
@@ -68,7 +72,25 @@ class GuardEngine:
         return [i for i, s in enumerate(atoms.get_chemical_symbols()) if s in METALS]
 
     def _coordination(self, atoms: Atoms) -> dict[int, int]:
-        """Per-atom bonded-neighbour counts for metal atoms.
+        """Per-atom bonded LIGAND (non-metal) neighbour counts for metal
+        atoms. Metal-metal contacts are deliberately excluded.
+
+        In close-packed metals (bulk Cu, Zr6 oxo MOF SBUs, Cu paddlewheels)
+        the second metal-metal coordination shell sits only a few
+        hundredths of an Angstrom beyond coordination_factor*(r_i+r_j) --
+        well within ordinary thermal pair-distance fluctuation (2-3 sigma
+        for bulk fcc Cu at 300 K) -- so a metal-metal bond count flickers
+        across that cutoff on most MD steps. Metal-ligand (metal<->
+        non-metal) bonds in this project's target chemistry -- coordination
+        compounds and MOFs -- do not have this problem: measured on cuprite
+        (Cu2O), the Cu-O bond sits ~10 sigma inside its cutoff with the next
+        Cu-O shell over an Angstrom beyond it, while the *Cu-Cu* contact is
+        the one sitting in the same near-degenerate flicker geometry as bulk
+        Cu (3.019 Å, only 0.28 Å inside the 3.30 Å Cu-Cu cutoff) -- counting
+        it is exactly what made the old implementation report Cu
+        coordination 14 instead of 2 there. Restricting the count to
+        metal<->non-metal pairs removes the flicker source while leaving
+        genuine ligand loss/gain fully detectable.
 
         Must use ase.neighborlist.neighbor_list, not
         atoms.get_all_distances(mic=True). The latter returns a single
@@ -87,9 +109,11 @@ class GuardEngine:
         metals = self._metal_indices(atoms)
         if not metals:
             return {}
+        is_metal = np.array([s in METALS for s in atoms.get_chemical_symbols()])
         cutoffs = self.cfg.coordination_factor * covalent_radii[atoms.numbers]
         ii, jj = neighbor_list("ij", atoms, cutoffs)
-        counts = np.bincount(ii, minlength=len(atoms))
+        ligand_bond = is_metal[ii] & ~is_metal[jj]      # metal <-> non-metal only
+        counts = np.bincount(ii[ligand_bond], minlength=len(atoms))
         return {i: int(counts[i]) for i in metals}
 
     def set_volume_reference(self, v0: float) -> None:
@@ -179,13 +203,24 @@ class GuardEngine:
         if self._ref_coord:
             now = self._coordination(atoms)
             for i, n0 in self._ref_coord.items():
-                if i in now and now[i] != n0:
-                    trip = self._emit("coordination", step,
-                                      f"metal atom {i} coordination {n0} -> {now[i]}")
-                    if trip:
-                        return trip
-                if i not in now:
-                    trip = self._emit("coordination", step, f"metal atom {i} missing")
+                current = now.get(i)
+                changed = current != n0
+                # A change must survive coordination_persistence CONSECUTIVE
+                # check_frame calls before it is reported. Physically: a
+                # genuine ligand dissociation is permanent and keeps
+                # incrementing this streak every call, while a thermal
+                # flicker reverts and resets it to 0 on the very next call
+                # that matches the reference again. This is what lets the
+                # guard stay armed on metal-ligand bonding (real, sustained
+                # changes still trip) while ignoring the sub-cutoff flicker
+                # inherent to close-packed metal-metal contacts.
+                self._coord_streak[i] = self._coord_streak.get(i, 0) + 1 if changed else 0
+                if changed and self._coord_streak[i] >= self.cfg.coordination_persistence:
+                    if current is None:
+                        msg = f"metal atom {i} missing"
+                    else:
+                        msg = f"metal atom {i} coordination {n0} -> {current}"
+                    trip = self._emit("coordination", step, msg)
                     if trip:
                         return trip
         return None

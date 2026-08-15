@@ -1,18 +1,7 @@
 import json
 import pytest
-from xtal.guards import GuardConfig
 from xtal.validation.references import REFERENCES, get_references, load_reference
 from xtal.validation.harness import validate_structure, merge_scorecard, run_validation
-
-# Coordination guard miscalibration on close-packed metals (tracked
-# separately; xtal/guards.py is untouched, no default changed): same
-# precedent as tests/test_dynamics.py's _BULK_CU_GUARD, reused verbatim in
-# tests/test_npt.py and tests/test_expansion.py. Bulk Cu's ordinary thermal
-# vibration during MD nudges a second-shell metal-metal contact past the
-# guard's bonded-neighbour cutoff and trips it; unrelated to the harness
-# itself, so it is silenced here exactly like every other real-MD test on
-# this fixture.
-_BULK_CU_GUARD = GuardConfig(modes={"coordination": "off"})
 
 
 def test_reference_set_shape():
@@ -44,8 +33,7 @@ def test_validate_structure_writes_json(cu, tmp_path):
     entry = next(e for e in REFERENCES if e.name == "cu_test")
     report = validate_structure(
         "emt", entry, md_steps=200, out_dir=tmp_path / "scorecard",
-        md_kwargs=dict(warmup_steps=50, sample_interval=50, seed=1,
-                       guard_config=_BULK_CU_GUARD))
+        md_kwargs=dict(warmup_steps=50, sample_interval=50, seed=1))
     p = tmp_path / "scorecard" / "emt__cu_test.json"
     assert p.exists()
     on_disk = json.loads(p.read_text())

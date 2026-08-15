@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 from ase.build import bulk
+from ase.calculators.singlepoint import SinglePointCalculator
 from xtal.guards import GuardConfig, GuardEngine, METALS
 
 
@@ -82,3 +83,68 @@ def test_mode_off_disables(cu):
     row = base_row(cu)
     row["com_speed"] = 1e6
     assert eng.check_scalars(5, row) is None
+
+
+def test_warn_mode_does_not_mask_later_fail_guard(cu):
+    """A guard set to warn must not suppress evaluation of later guards.
+
+    check_scalars checks energy -> volume_drift -> com_drift -> skew in
+    order. Reproduces a real scenario: the energy-jump guard is merely
+    warned, but a 50% volume explosion (still in default fail mode) must
+    still be reported. Before the fix, `return self._emit(...)` returned
+    unconditionally, so the warned energy branch swallowed the volume trip.
+    """
+    cfg = GuardConfig(modes={"energy": "warn"})
+    eng = GuardEngine(cfg, cutoff=1.0, temperature_K=300.0, atoms0=cu)
+    eng.set_volume_reference(cu.get_volume())
+    eng.check_scalars(1, base_row(cu))  # seeds _last_epot
+
+    row2 = base_row(cu)
+    row2["epot_ev"] += 10.0             # ~0.31 eV/atom jump: only WARNED
+    row2["vol_A3"] = cu.get_volume() * 1.5  # 50% volume explosion: still FAIL
+
+    trip = eng.check_scalars(2, row2)
+    assert trip is not None and trip.guard == "volume_drift"
+    assert any("energy" in w for w in eng.warnings)
+
+
+def test_energy_jump_trips(cu):
+    eng = make_engine(cu)
+    eng.set_volume_reference(cu.get_volume())
+    row1 = base_row(cu)
+    eng.check_scalars(1, row1)  # seed _last_epot
+    row2 = base_row(cu)
+    row2["epot_ev"] = row1["epot_ev"] + 10.0  # 10/32 = 0.3125 eV/atom > 0.05
+    trip = eng.check_scalars(2, row2)
+    assert trip is not None and trip.guard == "energy"
+
+
+def test_energy_jump_below_threshold_no_trip(cu):
+    eng = make_engine(cu)
+    eng.set_volume_reference(cu.get_volume())
+    row1 = base_row(cu)
+    eng.check_scalars(1, row1)  # seed _last_epot
+    row2 = base_row(cu)
+    row2["epot_ev"] = row1["epot_ev"] + 0.1  # 0.1/32 ~ 0.003 eV/atom < 0.05
+    trip = eng.check_scalars(2, row2)
+    assert trip is None
+
+
+def test_force_guard_trips(cu):
+    atoms = cu.copy()
+    forces = np.zeros((len(atoms), 3))
+    forces[0, 0] = 100.0  # > force_max default 50 eV/A
+    atoms.calc = SinglePointCalculator(atoms, forces=forces, energy=0.0)
+    eng = make_engine(cu)
+    trip = eng.check_frame(1, atoms)
+    assert trip is not None and trip.guard == "force"
+
+
+def test_force_guard_below_threshold_no_trip(cu):
+    atoms = cu.copy()
+    forces = np.zeros((len(atoms), 3))
+    forces[0, 0] = 1.0  # well below force_max default 50 eV/A
+    atoms.calc = SinglePointCalculator(atoms, forces=forces, energy=0.0)
+    eng = make_engine(cu)
+    trip = eng.check_frame(1, atoms)
+    assert trip is None

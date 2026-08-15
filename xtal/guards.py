@@ -97,30 +97,52 @@ class GuardEngine:
 
     # -- checks -------------------------------------------------------------
     def check_scalars(self, step: int, row: dict) -> Optional[GuardTrip]:
+        # Every branch below must follow check_frame's pattern: only
+        # short-circuit when _emit actually returns a GuardTrip. _emit
+        # returns None for both "warn" and "off" modes, so an unconditional
+        # `return self._emit(...)` would let an earlier warn/off guard
+        # silently swallow every later fail-mode guard for this step —
+        # exactly the false confidence guards exist to prevent.
         epot = row["epot_ev"]
         if not np.isfinite(epot):
-            return self._emit("energy", step, f"non-finite energy {epot}")
-        if self._last_epot is not None:
-            jump = abs(epot - self._last_epot) / self._natoms
-            if self._v0 is not None and jump > self.cfg.energy_jump:
-                self._last_epot = epot
-                return self._emit("energy", step, f"|dE| {jump:.3f} eV/atom in one step")
-        self._last_epot = epot
+            trip = self._emit("energy", step, f"non-finite energy {epot}")
+            if trip:
+                return trip
+            # epot is not a usable number either way; leave _last_epot at
+            # its previous valid value and skip the jump check below.
+        else:
+            jump_trip = None
+            if self._last_epot is not None and self._v0 is not None:
+                jump = abs(epot - self._last_epot) / self._natoms
+                if jump > self.cfg.energy_jump:
+                    jump_trip = self._emit("energy", step,
+                                           f"|dE| {jump:.3f} eV/atom in one step")
+            # _last_epot is updated exactly once here, regardless of
+            # whether the jump guard tripped, warned, or was off.
+            self._last_epot = epot
+            if jump_trip:
+                return jump_trip
 
         if self._v0 is not None:
             drift = abs(row["vol_A3"] / self._v0 - 1.0)
             if drift > self.cfg.volume_drift:
-                return self._emit("volume_drift", step,
+                trip = self._emit("volume_drift", step,
                                   f"|V/V0 - 1| = {drift:.2f} > {self.cfg.volume_drift}")
+                if trip:
+                    return trip
 
         if row["com_speed"] > self._com_limit:
-            return self._emit("com_drift", step,
+            trip = self._emit("com_drift", step,
                               f"COM speed {row['com_speed']:.2e} > {self._com_limit:.2e}")
+            if trip:
+                return trip
 
         for name in ("alpha", "beta", "gamma"):
             ang = row[name]
             if not (self.cfg.skew_low <= ang <= self.cfg.skew_high):
-                return self._emit("skew", step, f"cell angle {name}={ang:.1f} deg")
+                trip = self._emit("skew", step, f"cell angle {name}={ang:.1f} deg")
+                if trip:
+                    return trip
         return None
 
     def check_frame(self, step: int, atoms: Atoms) -> Optional[GuardTrip]:

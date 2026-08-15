@@ -1,5 +1,6 @@
-import json
 import numpy as np
+import pytest
+from ase.calculators.emt import EMT
 from xtal.results import Provenance, RunDir, RunResult, RunFailure
 
 
@@ -44,3 +45,107 @@ def test_result_flags(cu):
                      atoms=cu, provenance=p)
     assert ok.ok and not bad.ok
     assert len(ok.cell_parameters) == 6
+
+
+def test_ok_flag_is_immutable(cu):
+    """Test that ok flag cannot be overwritten on RunResult."""
+    p = Provenance.collect(cu, model="emt", params={}, seed=0, device="cpu", dtype="float64")
+    result = RunResult(atoms=cu, energy=-1.0, forces=np.zeros((len(cu), 3)),
+                      stress_gpa=np.zeros(6), converged=True, steps=5,
+                      spacegroup_before="Fm-3m (225)", spacegroup_after="Fm-3m (225)",
+                      provenance=p)
+    with pytest.raises(AttributeError):
+        result.ok = False
+
+
+def test_ok_flag_not_in_init(cu):
+    """Test that ok cannot be passed to RunResult constructor."""
+    p = Provenance.collect(cu, model="emt", params={}, seed=0, device="cpu", dtype="float64")
+    with pytest.raises(TypeError):
+        RunResult(atoms=cu, energy=-1.0, forces=np.zeros((len(cu), 3)),
+                 stress_gpa=np.zeros(6), converged=True, steps=5,
+                 spacegroup_before="Fm-3m (225)", spacegroup_after="Fm-3m (225)",
+                 provenance=p, ok=True)
+
+
+def test_ok_flag_immutable_on_failure(cu):
+    """Test that ok flag cannot be overwritten on RunFailure."""
+    p = Provenance.collect(cu, model="emt", params={}, seed=0, device="cpu", dtype="float64")
+    failure = RunFailure(guard="volume_drift", step=120, message="V blew up",
+                        atoms=cu, provenance=p)
+    with pytest.raises(AttributeError):
+        failure.ok = True
+
+
+def test_structure_hash_ignores_calculator(cu):
+    """Test that structure hash is unchanged after adding calculator results."""
+    p1 = Provenance.collect(cu, model="emt", params={}, seed=0, device="cpu", dtype="float64")
+
+    cu_with_calc = cu.copy()
+    cu_with_calc.calc = EMT()
+    cu_with_calc.get_potential_energy()
+    cu_with_calc.get_forces()
+
+    p2 = Provenance.collect(cu_with_calc, model="emt", params={}, seed=0, device="cpu", dtype="float64")
+
+    assert p1.to_dict()["input_hash"] == p2.to_dict()["input_hash"]
+
+
+def test_params_coercion_numpy_scalars(cu):
+    """Test that numpy scalars are properly coerced in params."""
+    params = {
+        "temp_int": np.int64(100),
+        "temp_float": np.float64(300.5),
+        "regular_int": 100,
+        "regular_float": 300.5,
+        "none_val": None,
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+    d = p.to_dict()
+
+    assert d["params"]["temp_int"] == 100
+    assert d["params"]["temp_float"] == 300.5
+    assert isinstance(d["params"]["temp_int"], int)
+    assert isinstance(d["params"]["temp_float"], float)
+
+
+def test_params_coercion_arrays_and_tuples(cu):
+    """Test that arrays and tuples are properly coerced to lists."""
+    params = {
+        "array": np.array([1.0, 2.0, 3.0]),
+        "tuple": (1.0, 2.0, 3.0),
+        "nested_tuple": (1, (2.0, 3.0)),
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+    d = p.to_dict()
+
+    assert d["params"]["array"] == [1.0, 2.0, 3.0]
+    assert d["params"]["tuple"] == [1.0, 2.0, 3.0]
+    assert d["params"]["nested_tuple"] == [1, [2.0, 3.0]]
+
+
+def test_provenance_to_dict_deep_copy(cu):
+    """Test that to_dict() returns a deep copy and mutations don't affect the original."""
+    p = Provenance.collect(cu, model="emt", params={"a": 1, "b": 2}, seed=0, device="cpu", dtype="float64")
+
+    d1 = p.to_dict()
+    d1["model"] = "TAMPERED_MODEL"
+    d1["versions"]["ase"] = "TAMPERED_VERSION"
+
+    d2 = p.to_dict()
+    assert d2["model"] == "emt"
+    assert d2["versions"]["ase"] != "TAMPERED_VERSION"
+
+
+def test_rundir_collision_handling(cu, tmp_path):
+    """Test that RunDir handles name collisions by adding numeric suffixes."""
+    rd1 = RunDir.create("test", base=tmp_path / "runs")
+    rd2 = RunDir.create("test", base=tmp_path / "runs")
+    rd3 = RunDir.create("test", base=tmp_path / "runs")
+
+    assert rd1.path != rd2.path
+    assert rd2.path != rd3.path
+    assert rd1.path != rd3.path
+    assert rd1.path.is_dir()
+    assert rd2.path.is_dir()
+    assert rd3.path.is_dir()

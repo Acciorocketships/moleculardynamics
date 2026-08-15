@@ -1,6 +1,7 @@
 """Result types, run directories, provenance. Provenance is cheap now,
 impossible to retrofit."""
 from __future__ import annotations
+import copy
 import datetime
 import hashlib
 import importlib.metadata
@@ -20,9 +21,34 @@ _VERSIONED = ("ase", "numpy", "spglib", "pymatgen", "torch")
 
 
 def _structure_hash(atoms: Atoms) -> str:
+    """Hash structure only (positions, cell, species, pbc), not calculator results."""
+    clean = atoms.copy()
+    clean.calc = None
     buf = io.StringIO()
-    ase.io.write(buf, atoms, format="extxyz")
+    ase.io.write(buf, clean, format="extxyz")
     return hashlib.sha256(buf.getvalue().encode()).hexdigest()[:16]
+
+
+def _coerce_params(params: dict) -> dict:
+    """Recursively coerce params to JSON-serializable types.
+
+    Converts numpy scalars via .item(), arrays/tuples/lists to JSON lists,
+    dicts recursively, passes JSON-native scalars, falls back to str(v).
+    """
+    def coerce_value(v):
+        if isinstance(v, (int, float, str, bool, type(None))):
+            return v
+        if isinstance(v, (np.integer, np.floating)):
+            return v.item()
+        if isinstance(v, np.ndarray):
+            return v.tolist()
+        if isinstance(v, (tuple, list)):
+            return [coerce_value(x) for x in v]
+        if isinstance(v, dict):
+            return {k: coerce_value(val) for k, val in v.items()}
+        return str(v)
+
+    return {k: coerce_value(v) for k, v in params.items()}
 
 
 def _git_commit() -> str:
@@ -54,8 +80,7 @@ class Provenance:
             "natoms": len(atoms),
             "model": model,
             "model_version": model_version(model),
-            "params": {k: (v if isinstance(v, (int, float, str, bool, type(None)))
-                           else str(v)) for k, v in params.items()},
+            "params": _coerce_params(params),
             "seed": seed,
             "device": device,
             "dtype": dtype,
@@ -67,7 +92,7 @@ class Provenance:
         })
 
     def to_dict(self) -> dict:
-        return dict(self.data)
+        return copy.deepcopy(self.data)
 
     def write(self, path) -> None:
         Path(path).write_text(json.dumps(self.data, indent=2))
@@ -80,9 +105,16 @@ class RunDir:
     @classmethod
     def create(cls, name: str, base="runs") -> "RunDir":
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        path = Path(base) / f"{name}-{stamp}"
-        path.mkdir(parents=True, exist_ok=False)
-        return cls(path=path)
+        base_path = Path(base)
+        path = base_path / f"{name}-{stamp}"
+        suffix = 0
+        while True:
+            try:
+                path.mkdir(parents=True, exist_ok=False)
+                return cls(path=path)
+            except FileExistsError:
+                suffix += 1
+                path = base_path / f"{name}-{stamp}-{suffix}"
 
     @property
     def provenance_json(self): return self.path / "provenance.json"
@@ -114,7 +146,10 @@ class RunResult:
     spacegroup_before: str
     spacegroup_after: str
     provenance: Provenance
-    ok: bool = field(default=True, init=False)
+
+    @property
+    def ok(self) -> bool:
+        return True
 
     @property
     def cell_parameters(self) -> np.ndarray:
@@ -129,4 +164,7 @@ class RunFailure:
     atoms: Atoms
     provenance: Provenance
     run_dir: RunDir | None = None
-    ok: bool = field(default=False, init=False)
+
+    @property
+    def ok(self) -> bool:
+        return False

@@ -7,7 +7,7 @@ from ase.optimize import FIRE
 from .guards import GuardConfig, GuardEngine
 from .models import get_calculator, get_spec
 from .results import Provenance, RunFailure, RunResult
-from .structure import ensure_min_image, spacegroup_of, standard_cell
+from .structure import spacegroup_of, standard_cell
 from .units import to_ase_pressure, to_gpa
 
 
@@ -44,22 +44,21 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     `pressure` is the user-facing target hydrostatic pressure in GPa; it is
     converted to ASE's internal eV/A^3 via units.to_ase_pressure before it
     ever reaches FrechetCellFilter. Never hardcode the conversion here.
+
+    relax() never resizes the input: if the cell is too small for `model`'s
+    interaction cutoff (perpendicular width < 2*cutoff + margin), the
+    `min_image` guard trips and a RunFailure is returned rather than
+    silently relaxing (and reporting energy/forces/stress for) a different,
+    larger structure than the one you passed in -- energy is extensive, so
+    a silent supercell would silently change every extensive quantity in
+    the result. If you hit this, either load the structure with
+    `structure.load(path, cutoff=...)` (which auto-supercells at load time,
+    where it's explicit and provenance-visible) or call
+    `structure.make_supercell(atoms, reps)` yourself before calling relax()
+    -- relax() detects undersized cells, it does not repair them.
     """
     cfg = guard_config or GuardConfig()
     atoms = standard_cell(as_atoms(x))
-
-    # Minimum-image safety is normally established at structure.load() time
-    # (see structure.ensure_min_image), but callers commonly hand relax()
-    # raw Atoms that never went through load() -- exactly what the test
-    # suite's `cu` fixture does. The design intends the same check to run
-    # "at operation entry" in that case. It is only safe to auto-supercell
-    # here when the cell is free to grow (cell=True); a cell=False request
-    # is an explicit instruction to leave the cell exactly as given, so an
-    # undersized fixed cell is correctly left for the min_image guard below
-    # to flag rather than silently resized against the caller's intent.
-    if cell:
-        atoms = ensure_min_image(atoms, get_spec(model).cutoff,
-                                 margin=cfg.min_width_margin, auto=True)
 
     provenance = Provenance.collect(
         atoms, model=model,
@@ -100,6 +99,19 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     except _GuardStop as stop:
         return RunFailure(guard=stop.trip.guard, step=stop.trip.step,
                           message=stop.trip.message, atoms=atoms.copy(),
+                          provenance=provenance)
+
+    # The periodic in-run check above is gated by guard_interval and can
+    # therefore miss the final geometry entirely: a relaxation that
+    # converges in fewer than guard_interval steps only ever had its
+    # nsteps=0 starting state inspected (0 % guard_interval == 0 for any
+    # interval). Guards are the primary correctness mechanism, so the
+    # structure we are about to report energy/forces/stress for must itself
+    # be checked, unconditionally, regardless of the interval.
+    final_trip = engine.check_frame(opt.nsteps, atoms)
+    if final_trip is not None:
+        return RunFailure(guard=final_trip.guard, step=final_trip.step,
+                          message=final_trip.message, atoms=atoms.copy(),
                           provenance=provenance)
 
     sg_after = spacegroup_of(atoms)

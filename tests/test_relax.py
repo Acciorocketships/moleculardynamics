@@ -50,3 +50,20 @@ def test_guard_trip_returns_failure(cu):
                 guard_interval=1)
     assert not out.ok
     assert out.guard == "close_contact"
+
+
+def test_final_geometry_always_guard_checked(cu):
+    # guard_interval=10 (default) only periodically checks nsteps that are
+    # multiples of 10 -- nsteps=0 (before any step) is always one of them,
+    # but the FINAL geometry of a run that finishes sooner never lands on a
+    # multiple unless checked unconditionally after opt.run() returns. A
+    # strong compressive pressure with a tight min_width_margin shrinks the
+    # cell below the min-image threshold well within the `steps=8` cap
+    # (< guard_interval), while the untouched starting cell still clears
+    # the threshold at nsteps=0 -- so only an unconditional final check
+    # can catch this, not the periodic one.
+    cfg = GuardConfig(min_width_margin=0.75)  # need = 2*5.0+0.75 = 10.75 Å
+    out = relax(cu, "emt", pressure=500.0, steps=8, fmax=1e-8,
+                guard_config=cfg, guard_interval=10)
+    assert not out.ok
+    assert out.guard == "min_image"

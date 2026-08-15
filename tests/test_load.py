@@ -59,14 +59,36 @@ O3 O 0.0 0.0 0.5 1.0
 O4 O 0.5 0.5 0.5 1.0
 """
 
+# Standard primitive diamond cell: rhombohedral, a=2.522 A, alpha=beta=gamma
+# =60 deg, 2 atoms -- the reduced form distributed by Materials Project,
+# spglib, and COD. This is the regression fixture: a coordination check that
+# only ever sees the N x N nearest-image distance matrix (N=2 atoms here)
+# can report at most 1 neighbour per atom, wrongly flagging real diamond.
+# A correct, periodic-image-aware neighbour count (ase.neighborlist.
+# neighbor_list) reports the true coordination of 4 for both atoms. Verified
+# computationally: spacegroup Fd-3m (227), neighbor_list counts [4, 4].
+DIAMOND_PRIMITIVE_CIF = """data_diamond_primitive
+_cell_length_a 2.522
+_cell_length_b 2.522
+_cell_length_c 2.522
+_cell_angle_alpha 60
+_cell_angle_beta 60
+_cell_angle_gamma 60
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 C 0.0 0.0 0.0
+C2 C 0.25 0.25 0.25
+"""
+
 # Full conventional diamond-cubic cell (all 8 basis atoms of the FCC lattice
 # + 2-atom motif), so every carbon genuinely has 4 covalent neighbours at
-# ~1.545 A under mic. A 2-atom primitive-motif-only cell (just the two
-# fractional sites) is NOT enough here: atoms.get_all_distances(mic=True)
-# returns only the single nearest periodic image per atom pair, so with only
-# 2 atoms in the cell each carbon would appear to have just 1 neighbour --
-# silently defeating the coordination check below. Verified computationally
-# that this 8-atom cell gives neighbour count 4 for every atom.
+# ~1.545 A -- an independent, larger-cell confirmation of the same physical
+# structure as DIAMOND_PRIMITIVE_CIF above, kept alongside it per review.
 CARBON_NO_H_CIF = """data_diamond
 _cell_length_a 3.567
 _cell_length_b 3.567
@@ -139,6 +161,33 @@ O2 O 0.468 0.555426 0.5
 O3 O 0.468 0.444574 0.5
 """
 
+# Acetylene (HC#CH), linear: each carbon is bonded to exactly one C
+# (triple bond, ~1.20 A) and one H (~1.06 A) -- a terminal-alkyne-like sp
+# carbon environment. Only 2 neighbours total, same as a stripped methyl
+# carbon, but one of those neighbours IS hydrogen, so this must be ACCEPTED
+# (it never had its hydrogen stripped). In a large 20 A box to avoid
+# periodic contacts. Verified computationally: both carbons show
+# neighbours = ['H', 'C'] via neighbor_list.
+TERMINAL_ALKYNE_CIF = """data_acetylene
+_cell_length_a 20.0
+_cell_length_b 20.0
+_cell_length_c 20.0
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 C 0.470 0.5 0.5
+C2 C 0.530 0.5 0.5
+H1 H 0.417 0.5 0.5
+H2 H 0.583 0.5 0.5
+"""
+
 
 def _write(tmp_path, name, text):
     p = tmp_path / name
@@ -157,6 +206,23 @@ def test_load_mgo(tmp_path):
 def test_partial_occupancy_rejected(tmp_path):
     with pytest.raises(DisorderError):
         load(_write(tmp_path, "bad.cif", DISORDERED_CIF))
+
+
+def test_diamond_primitive_accepted(tmp_path):
+    # Regression test: this is the standard 2-atom rhombohedral primitive
+    # diamond cell as distributed by Materials Project/spglib/COD. A
+    # coordination check built on atoms.get_all_distances(mic=True) can
+    # report at most 1 neighbour per atom here (only 2 atoms in the cell),
+    # wrongly raising MissingHydrogenError on legitimate diamond. The
+    # periodic-image-aware neighbor_list-based check must accept it.
+    atoms = load(_write(tmp_path, "diamond_primitive.cif", DIAMOND_PRIMITIVE_CIF))
+    assert len(atoms) == 2
+    assert set(atoms.get_chemical_symbols()) == {"C"}
+    # cutoff= must not matter either: _check_hydrogens runs before any
+    # supercell is built, so supplying a cutoff must not "rescue" this case.
+    atoms2 = load(_write(tmp_path, "diamond_primitive2.cif", DIAMOND_PRIMITIVE_CIF),
+                  cutoff=6.0)
+    assert set(atoms2.get_chemical_symbols()) == {"C"}
 
 
 def test_diamond_carbon_accepted(tmp_path):
@@ -180,6 +246,15 @@ def test_carbonate_like_carbon_accepted(tmp_path):
     atoms = load(_write(tmp_path, "carbonate.cif", CARBONATE_LIKE_CIF))
     assert len(atoms) == 4
     assert set(atoms.get_chemical_symbols()) == {"C", "O"}
+
+
+def test_terminal_alkyne_carbon_accepted(tmp_path):
+    # Acetylene: each carbon has only 2 neighbours (1 C + 1 H) -- same count
+    # as a stripped methyl carbon, but one neighbour IS hydrogen, so this
+    # carbon never had its hydrogen stripped and must be accepted.
+    atoms = load(_write(tmp_path, "acetylene.cif", TERMINAL_ALKYNE_CIF))
+    assert len(atoms) == 4
+    assert set(atoms.get_chemical_symbols()) == {"C", "H"}
 
 
 def test_auto_supercell_meets_min_image(tmp_path):

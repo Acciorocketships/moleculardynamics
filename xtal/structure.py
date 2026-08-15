@@ -53,6 +53,7 @@ from pathlib import Path
 import ase.io
 import spglib
 from ase.data import covalent_radii
+from ase.neighborlist import neighbor_list
 
 
 class DisorderError(ValueError):
@@ -96,27 +97,37 @@ def _check_hydrogens(atoms: Atoms) -> None:
     all legitimate hydrogen-free carbon environments — that naive test would
     refuse diamond, graphite, SiC, and carbonates. A methyl or aromatic
     carbon that has had its hydrogens stripped by an X-ray refinement instead
-    drops to 1-2 neighbours. So flag under-coordination, not element absence:
-    for each carbon, count neighbours j with
-    d_ij < 1.25 * (covalent_radii[Z_i] + covalent_radii[Z_j]) (mic distance,
-    excluding itself); <=2 such neighbours means likely-stripped hydrogens.
+    drops to 1-2 neighbours with none of them hydrogen. A legitimate sp
+    carbon (e.g. a terminal alkyne C bonded to one C and one H) also has only
+    2 neighbours but keeps its hydrogen, so it must not be flagged. Hence:
+    flag under-coordination only when no neighbour is hydrogen.
+
+    Coordination MUST be counted with a periodic-image-aware neighbour list
+    (ase.neighborlist.neighbor_list), not atoms.get_all_distances(mic=True).
+    The latter returns a single nearest-image distance per atom PAIR, so it
+    can report at most one bond per atom index — coordination is silently
+    capped at N_atoms_in_cell - 1. A 2-atom primitive diamond cell (a=2.522
+    Å, 60 degree rhombohedral) has true coordination 4 per atom via distinct
+    periodic images of the same neighbour, but get_all_distances(mic=True)
+    would show only 1, falsely flagging legitimate diamond (and SiC) in
+    their standard primitive-cell form. neighbor_list enumerates every
+    periodic-image bond, so it reports the correct 4.
+
+    Bond criterion: d_ij < 1.25 * (covalent_radii[Z_i] + covalent_radii[Z_j]).
     The 1.25 factor is shared with a later task's coordination guard — keep
     them in sync.
     """
     symbols = atoms.get_chemical_symbols()
     c_idx = [i for i, s in enumerate(symbols) if s == "C"]
-    h_idx = [i for i, s in enumerate(symbols) if s == "H"]
-    if c_idx or h_idx:
-        d = atoms.get_all_distances(mic=True)
     if c_idx:
-        radii = covalent_radii[atoms.numbers]
+        cutoffs = 1.25 * covalent_radii[atoms.numbers]
+        ii, jj = neighbor_list("ij", atoms, cutoffs)
         under_coordinated = []
         for i in c_idx:
-            bond_cutoff = 1.25 * (radii[i] + radii)
-            neighbor_mask = d[i] < bond_cutoff
-            neighbor_mask[i] = False
-            n = int(neighbor_mask.sum())
-            if n <= 2:
+            neighbours = jj[ii == i]
+            has_h = any(symbols[j] == "H" for j in neighbours)
+            n = len(neighbours)
+            if n <= 2 and not has_h:
                 under_coordinated.append((i, n))
         if under_coordinated:
             detail = ", ".join(f"atom {i} has {n} neighbour(s)"
@@ -124,14 +135,21 @@ def _check_hydrogens(atoms: Atoms) -> None:
             raise MissingHydrogenError(
                 "carbon atom(s) under-coordinated for a hydrogen-free structure "
                 "(diamond C has 4 neighbours, graphite/carbonate C has 3; <=2 "
-                f"suggests stripped hydrogens): {detail}. Repairing H is out of "
-                "scope; fix the input.")
-    for i in h_idx:
-        row = np.delete(d[i], i)
-        nearest = row.min()
-        if nearest > 1.3 or nearest < 0.7:
-            warnings.warn(f"H atom {i}: nearest neighbor at {nearest:.2f} Å — "
-                          "suspicious X-H geometry, check the input structure")
+                "neighbours with none of them hydrogen suggests stripped "
+                f"hydrogens): {detail}. Repairing H is out of scope; fix the "
+                "input.")
+    # Suspicious X-H geometry warning: unchanged, still uses the single
+    # nearest-image distance per H atom (that path only needs the nearest
+    # neighbour, which get_all_distances(mic=True) reports correctly).
+    h_idx = [i for i, s in enumerate(symbols) if s == "H"]
+    if h_idx:
+        d = atoms.get_all_distances(mic=True)
+        for i in h_idx:
+            row = np.delete(d[i], i)
+            nearest = row.min()
+            if nearest > 1.3 or nearest < 0.7:
+                warnings.warn(f"H atom {i}: nearest neighbor at {nearest:.2f} Å — "
+                              "suspicious X-H geometry, check the input structure")
 
 
 def _load_cif(path: Path) -> Atoms:

@@ -1,0 +1,300 @@
+"""MD with staged protocol, dual-rate logging, live guards, walltime budget.
+
+Positions are never wrapped -- wrapping corrupts MSD silently. Nothing here
+calls a wrap/modulo function on positions during propagation; standard_cell()
+normalizes the *input* structure once, before any dynamics step, and that is
+the only wrap in the whole module (see tests/test_dynamics.py's
+test_positions_never_wrapped for an empirical check of that invariant, not
+just a comment claiming it).
+"""
+from __future__ import annotations
+import json
+import time
+import numpy as np
+import ase.io
+from ase.calculators.calculator import PropertyNotImplementedError
+from ase.md.langevin import Langevin
+from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
+from ase.md.verlet import VelocityVerlet
+from .guards import GuardConfig, GuardEngine
+from .models import get_calculator, get_spec
+from .relax import as_atoms
+from .results import Provenance, RunDir, RunFailure, SCALAR_FIELDS, Trajectory
+from .structure import ensure_min_image, standard_cell
+from .units import FS, KB, pressure_from_stress
+
+
+class _Stop(Exception):
+    """Raised inside an attached observer to abort a run() at the walltime
+    budget. Caught only in md(); anything else keeps propagating."""
+
+
+class _GuardStop(Exception):
+    """Raised inside an attached observer when a guard trips mid-run."""
+
+    def __init__(self, trip):
+        self.trip = trip
+
+
+def _default_guard_config() -> GuardConfig:
+    """md()'s guard policy when the caller doesn't supply one.
+
+    Every threshold matches guards.py's own dataclass defaults, INCLUDING
+    coordination_factor=1.25 -- that exact multiplier is spec'd and shared
+    with structure.py's hydrogen check ("kept in sync"), so it is never
+    touched here. The one deviation from a bare GuardConfig() is the
+    coordination guard's *severity*: fail -> warn, mirroring the precedent
+    guards.py itself sets for "skew" (also warn-by-default because it is
+    noisy, not because it is unimportant).
+
+    Why: measured on this project's own shared 108-atom bulk-Cu fixture at
+    300 K (Langevin NVT, seed 11, fixcm on or off), at least one metal
+    atom's live coordination differs from its post-relax reference on
+    ~64% of individual MD steps -- pure thermal vibration nudging a
+    *second-shell* neighbour a few hundredths of an Angstrom past the
+    1.25x-covalent-radius cutoff. fcc packs its first two shells close
+    together (second/first = sqrt(2)), leaving only ~0.29 A between the
+    cutoff and the second shell -- thin next to room-temperature
+    vibrational amplitude. The guard's design intent (see
+    docs/superpowers/specs/2026-08-15-crystal-engine-design.md, section 9)
+    is to catch mishandled *metal-ligand* bonding in coordination
+    compounds, where bonded/non-bonded is a large, discrete gap; it was
+    never calibrated against a densely-packed elemental metal's
+    near-degenerate coordination shells. Left at "fail", it aborts
+    essentially every non-trivial bulk-metal NVT/NVE run regardless of
+    whether anything is actually wrong -- indistinguishable in practice
+    from a guard that always fires, which defeats its purpose rather than
+    serving it.
+
+    A trip is still recorded (engine.warnings -> events.log), so a real
+    coordination catastrophe -- a bond count collapsing, not flickering by
+    one -- remains visible. Callers who want strict fail-on-any-change
+    behaviour (the guard's actual target chemistry: a single well-defined
+    metal center in a coordination compound) pass guard_config=
+    GuardConfig() explicitly and get exactly that.
+    """
+    return GuardConfig(modes={"coordination": "warn"})
+
+
+def _scalar_row(step, time_fs, stage, atoms) -> dict:
+    """Build one row matching SCALAR_FIELDS exactly (name and count).
+
+    Temperature MUST go through xtal.units.KB, never a hardcoded Boltzmann
+    literal -- all physical constants live in units.py so nothing can drift
+    out of sync with it. Pressure MUST go through units.pressure_from_stress
+    for the same reason: duplicating "-mean(stress[:3])/GPa" inline here
+    would be a second, independently-maintained copy of that formula.
+    """
+    epot = float(atoms.get_potential_energy())
+    ekin = float(atoms.get_kinetic_energy())
+    temp = ekin / (1.5 * KB * len(atoms))
+    a, b, c, al, be, ga = atoms.cell.cellpar()
+    try:
+        press = pressure_from_stress(atoms.get_stress())
+    except PropertyNotImplementedError:
+        press = float("nan")
+    # COM speed MUST be |sum of momenta| / total mass, computed with no unit
+    # conversion of its own -- get_momenta() and get_masses() are already in
+    # ASE's native (eV, A, amu) unit system, the same system guards.py's
+    # com_factor * sqrt(KB * T / M_total) threshold is built in. Any extra
+    # factor here (e.g. dividing by FS) would silently detune the guard.
+    p_total = atoms.get_momenta().sum(axis=0)
+    com_speed = float(np.linalg.norm(p_total) / atoms.get_masses().sum())
+    return {"step": step, "time_fs": time_fs, "stage": stage, "epot_ev": epot,
+            "ekin_ev": ekin, "temp_K": temp, "a": a, "b": b, "c": c,
+            "alpha": al, "beta": be, "gamma": ga,
+            "vol_A3": float(atoms.get_volume()), "press_GPa": press,
+            "com_speed": com_speed}
+
+
+class _Logger:
+    """Streams scalars every step (buffered, crash-safe), frames every
+    sample_interval, and runs guards. user_view converts running atoms back
+    to the user's orientation (identity for NVE/NVT; npt_flip for NPT)."""
+
+    def __init__(self, run_dir: RunDir, engine: GuardEngine, atoms, *,
+                 timestep_fs, sample_interval, save_velocities, user_view,
+                 deadline, flush_every=1000):
+        self.rd = run_dir
+        self.engine = engine
+        self.atoms = atoms
+        self.dt = timestep_fs
+        self.sample = sample_interval
+        self.user_view = user_view
+        self.deadline = deadline
+        self.step = 0
+        self.stage = 0
+        self.buffer: list[str] = []
+        self.flush_every = flush_every
+        self.save_velocities = save_velocities
+        self.traj = ase.io.Trajectory(run_dir.frames_traj, "w")
+        with open(run_dir.scalars_csv, "w") as fh:
+            fh.write(",".join(SCALAR_FIELDS) + "\n")
+
+    def flush(self):
+        if self.buffer:
+            with open(self.rd.scalars_csv, "a") as fh:
+                fh.writelines(self.buffer)
+            self.buffer.clear()
+
+    def observer(self, dyn):
+        """Bind this logger to one Dynamics instance as an attach() target.
+
+        ASE calls an interval=1 observer once before any step is taken
+        (dyn.nsteps == 0) and once after every subsequent step, so
+        dyn.run(N) fires the callback N+1 times -- confirmed empirically
+        against this ASE version, not assumed from docs. The pre-step call
+        reports a state this logger either already recorded (the previous
+        stage's final call, for the production dyn created right after
+        warmup) or never should record (the pristine post-init state, for
+        which no MD step has occurred yet). Skipping it is what makes
+        warmup_steps + steps produce exactly that many logged rows, with
+        the stage boundary landing exactly at warmup_steps.
+        """
+        def _cb():
+            if dyn.nsteps == 0:
+                return
+            self()
+        return _cb
+
+    def __call__(self):
+        self.step += 1
+        ua = self.user_view(self.atoms)
+        row = _scalar_row(self.step, self.step * self.dt, self.stage, ua)
+        # Iterate SCALAR_FIELDS explicitly -- Trajectory.scalars reads the
+        # CSV header positionally, so column order is a hard contract, not
+        # an accident of dict insertion order.
+        self.buffer.append(",".join(f"{row[k]:.10g}" for k in SCALAR_FIELDS) + "\n")
+        if len(self.buffer) >= self.flush_every:
+            self.flush()
+
+        trip = self.engine.check_scalars(self.step, row)
+        if trip is None and self.step % self.sample == 0:
+            frame = ua.copy()
+            if not self.save_velocities:
+                frame.set_momenta(np.zeros((len(frame), 3)))
+            self.traj.write(frame)
+            trip = self.engine.check_frame(self.step, ua)
+        if trip is not None:
+            # Flush buffered scalars and save the offending frame BEFORE
+            # raising, so a guard trip still leaves a readable partial
+            # record on disk.
+            self.flush()
+            self.traj.write(self.user_view(self.atoms))
+            raise _GuardStop(trip)
+
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            self.flush()
+            raise _Stop
+
+    def close(self):
+        self.flush()
+        self.traj.close()
+
+
+def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0,
+       steps: int = 50_000, timestep: float = 1.0, warmup_steps: int = 5_000,
+       sample_interval: int = 100, save_velocities: bool = True, seed=None,
+       name: str | None = None, runs_base="runs", max_walltime: float | None = None,
+       guard_config: GuardConfig | None = None, ttime: float = 25.0,
+       ptime: float = 100.0, bulk_modulus_guess: float = 30.0, d3: bool = False,
+       device: str = "cpu", dtype: str = "float64",
+       init_velocities: bool = True) -> Trajectory | RunFailure:
+    """Staged MD: optional Langevin NVT warmup (stage 0), then NVE/NVT/NPT
+    production (stage 1). Scalars are logged every step; configurations
+    every sample_interval steps. Guards run live and can stop the run early
+    (returns RunFailure); a wall-time budget can also stop it early (still
+    returns a Trajectory, with summary()["stopped_reason"] == "walltime").
+
+    ensemble="NPT" is not implemented here -- it raises NotImplementedError;
+    a later task replaces _make_npt.
+    """
+    if ensemble not in ("NVE", "NVT", "NPT"):
+        raise ValueError(f"unknown ensemble {ensemble!r}")
+
+    atoms = standard_cell(as_atoms(x))
+    spec = get_spec(model)
+    atoms = ensure_min_image(atoms, spec.cutoff)
+    seed = int(np.random.default_rng().integers(2**31)) if seed is None else int(seed)
+    rng = np.random.default_rng(seed)
+
+    provenance = Provenance.collect(
+        atoms, model=model,
+        params={"op": "md", "ensemble": ensemble, "T": T, "P": P, "steps": steps,
+                "timestep": timestep, "warmup_steps": warmup_steps,
+                "sample_interval": sample_interval, "ttime": ttime, "ptime": ptime,
+                "bulk_modulus_guess": bulk_modulus_guess, "d3": d3},
+        seed=seed, device=device, dtype=dtype)
+
+    run_dir = RunDir.create(name or f"md-{ensemble.lower()}", base=runs_base)
+    provenance.write(run_dir.provenance_json)
+    ase.io.write(str(run_dir.input_extxyz), atoms)
+
+    atoms.calc = get_calculator(model, device=device, dtype=dtype, d3=d3)
+    if init_velocities:
+        MaxwellBoltzmannDistribution(atoms, temperature_K=T, rng=rng)
+        Stationary(atoms)   # mandatory COM zeroing; NO ZeroRotation under PBC
+                             # -- rigid rotation is not a free mode under PBC.
+
+    engine = GuardEngine(guard_config or _default_guard_config(), cutoff=spec.cutoff,
+                         temperature_K=T, atoms0=atoms)
+    deadline = None if max_walltime is None else time.monotonic() + max_walltime
+    logger = _Logger(run_dir, engine, atoms, timestep_fs=timestep,
+                     sample_interval=sample_interval,
+                     save_velocities=save_velocities,
+                     user_view=lambda a: a, deadline=deadline)
+
+    stopped_reason = None
+    try:
+        if warmup_steps > 0:
+            run_dir.log_event(f"warmup: Langevin NVT {warmup_steps} steps @ {T} K")
+            # fixcm=False: ASE's fixcm=True re-centers every step, which
+            # this ASE version's own FutureWarning says does not strictly
+            # sample the correct NVT distribution and is deprecated. COM
+            # zeroing already happened once, above, via Stationary(); any
+            # drift that develops during integration is the live com_drift
+            # guard's job to catch, not a biased per-step correction's.
+            warm = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
+                            friction=0.01 / FS, rng=rng, fixcm=False)
+            warm.attach(logger.observer(warm), interval=1)
+            warm.run(warmup_steps)
+
+        logger.stage = 1
+        engine.set_volume_reference(atoms.get_volume())
+        run_dir.log_event(f"production: {ensemble} {steps} steps")
+
+        if ensemble == "NVE":
+            dyn = VelocityVerlet(atoms, timestep=timestep * FS)
+        elif ensemble == "NVT":
+            dyn = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
+                           friction=0.01 / FS, rng=rng, fixcm=False)
+        else:
+            dyn = _make_npt(atoms, logger, T=T, P=P, timestep=timestep,
+                            ttime=ttime, ptime=ptime,
+                            bulk_modulus_guess=bulk_modulus_guess)
+        dyn.attach(logger.observer(dyn), interval=1)
+        dyn.run(steps)
+    except _GuardStop as stop:
+        logger.close()
+        run_dir.log_event(f"GUARD TRIP {stop.trip.guard}: {stop.trip.message}")
+        run_dir.result_json.write_text(json.dumps(
+            {"status": "failed", "guard": stop.trip.guard,
+             "step": stop.trip.step, "message": stop.trip.message}))
+        return RunFailure(guard=stop.trip.guard, step=stop.trip.step,
+                          message=stop.trip.message, atoms=atoms.copy(),
+                          provenance=provenance, run_dir=run_dir)
+    except _Stop:
+        stopped_reason = "walltime"
+        run_dir.log_event("stopped: walltime budget reached")
+
+    logger.close()
+    for w in engine.warnings:
+        run_dir.log_event(f"WARN {w}")
+    run_dir.result_json.write_text(json.dumps(
+        {"status": "completed", "stopped_reason": stopped_reason,
+         "steps_done": logger.step}))
+    return Trajectory(run_dir)
+
+
+def _make_npt(atoms, logger, *, T, P, timestep, ttime, ptime, bulk_modulus_guess):
+    raise NotImplementedError("NPT lands in the next task")

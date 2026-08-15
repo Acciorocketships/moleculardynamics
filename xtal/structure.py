@@ -89,20 +89,49 @@ def ensure_min_image(atoms: Atoms, cutoff: float, *, margin: float = 0.5,
 
 
 def _check_hydrogens(atoms: Atoms) -> None:
-    symbols = set(atoms.get_chemical_symbols())
-    if "C" in symbols and "H" not in symbols:
-        raise MissingHydrogenError(
-            "structure contains carbon but no hydrogen — likely an X-ray "
-            "structure with omitted H. Repairing H is out of scope; fix the input.")
-    if "H" in symbols:
-        h_idx = [i for i, s in enumerate(atoms.get_chemical_symbols()) if s == "H"]
+    """Flag structures that are missing hydrogens the chemistry requires.
+
+    Testing "carbon present, hydrogen absent" is too blunt: diamond (4
+    covalent neighbours), graphite, and carbonate carbon (3 neighbours) are
+    all legitimate hydrogen-free carbon environments — that naive test would
+    refuse diamond, graphite, SiC, and carbonates. A methyl or aromatic
+    carbon that has had its hydrogens stripped by an X-ray refinement instead
+    drops to 1-2 neighbours. So flag under-coordination, not element absence:
+    for each carbon, count neighbours j with
+    d_ij < 1.25 * (covalent_radii[Z_i] + covalent_radii[Z_j]) (mic distance,
+    excluding itself); <=2 such neighbours means likely-stripped hydrogens.
+    The 1.25 factor is shared with a later task's coordination guard — keep
+    them in sync.
+    """
+    symbols = atoms.get_chemical_symbols()
+    c_idx = [i for i, s in enumerate(symbols) if s == "C"]
+    h_idx = [i for i, s in enumerate(symbols) if s == "H"]
+    if c_idx or h_idx:
         d = atoms.get_all_distances(mic=True)
-        for i in h_idx:
-            row = np.delete(d[i], i)
-            nearest = row.min()
-            if nearest > 1.3 or nearest < 0.7:
-                warnings.warn(f"H atom {i}: nearest neighbor at {nearest:.2f} Å — "
-                              "suspicious X-H geometry, check the input structure")
+    if c_idx:
+        radii = covalent_radii[atoms.numbers]
+        under_coordinated = []
+        for i in c_idx:
+            bond_cutoff = 1.25 * (radii[i] + radii)
+            neighbor_mask = d[i] < bond_cutoff
+            neighbor_mask[i] = False
+            n = int(neighbor_mask.sum())
+            if n <= 2:
+                under_coordinated.append((i, n))
+        if under_coordinated:
+            detail = ", ".join(f"atom {i} has {n} neighbour(s)"
+                               for i, n in under_coordinated)
+            raise MissingHydrogenError(
+                "carbon atom(s) under-coordinated for a hydrogen-free structure "
+                "(diamond C has 4 neighbours, graphite/carbonate C has 3; <=2 "
+                f"suggests stripped hydrogens): {detail}. Repairing H is out of "
+                "scope; fix the input.")
+    for i in h_idx:
+        row = np.delete(d[i], i)
+        nearest = row.min()
+        if nearest > 1.3 or nearest < 0.7:
+            warnings.warn(f"H atom {i}: nearest neighbor at {nearest:.2f} Å — "
+                          "suspicious X-H geometry, check the input structure")
 
 
 def _load_cif(path: Path) -> Atoms:

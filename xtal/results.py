@@ -181,3 +181,87 @@ class RunFailure:
     @property
     def ok(self) -> bool:
         return False
+
+
+SCALAR_FIELDS = ("step", "time_fs", "stage", "epot_ev", "ekin_ev", "temp_K",
+                 "a", "b", "c", "alpha", "beta", "gamma", "vol_A3",
+                 "press_GPa", "com_speed")
+
+_AMU_PER_A3_TO_G_CM3 = 1.66053906660
+
+
+class Trajectory:
+    """Lazy view over a run directory. Frames stay on disk; scalars load once."""
+    ok = True
+
+    def __init__(self, run_dir: RunDir):
+        self.run_dir = run_dir if isinstance(run_dir, RunDir) else RunDir(Path(run_dir))
+        self._scalars = None
+
+    @property
+    def scalars(self):
+        if self._scalars is None:
+            self._scalars = np.genfromtxt(self.run_dir.scalars_csv, delimiter=",",
+                                          names=True)
+            self._scalars = np.atleast_1d(self._scalars)
+        return self._scalars
+
+    @property
+    def provenance(self) -> dict:
+        return json.loads(self.run_dir.provenance_json.read_text())
+
+    @property
+    def summary(self) -> dict:
+        if self.run_dir.result_json.exists():
+            return json.loads(self.run_dir.result_json.read_text())
+        return {"status": "running"}
+
+    @property
+    def n_frames(self) -> int:
+        with ase.io.Trajectory(self.run_dir.frames_traj) as t:
+            return len(t)
+
+    def frames(self):
+        with ase.io.Trajectory(self.run_dir.frames_traj) as t:
+            for atoms in t:
+                yield atoms
+
+    def last_atoms(self) -> Atoms:
+        with ase.io.Trajectory(self.run_dir.frames_traj) as t:
+            return t[-1]
+
+    def export(self, path) -> None:
+        ase.io.write(str(path), list(self.frames()), format="extxyz")
+
+    # -- statistics (production only, then drop equilibration fraction) -----
+    def _production(self, equilibration: float):
+        s = self.scalars
+        prod = s[s["stage"] == 1]
+        skip = int(len(prod) * equilibration)
+        return prod[skip:]
+
+    def _stat(self, field: str, equilibration: float):
+        from .analysis.lattice import block_average
+        return block_average(self._production(equilibration)[field])
+
+    def lattice_parameters(self, equilibration: float = 0.2):
+        from .analysis.lattice import cellpar_stats
+        p = self._production(equilibration)
+        cellpars = np.column_stack([p[n] for n in
+                                    ("a", "b", "c", "alpha", "beta", "gamma")])
+        return cellpar_stats(cellpars)
+
+    def energy(self, equilibration: float = 0.2):
+        return self._stat("epot_ev", equilibration)
+
+    def temperature(self, equilibration: float = 0.2):
+        return self._stat("temp_K", equilibration)
+
+    def volume(self, equilibration: float = 0.2):
+        return self._stat("vol_A3", equilibration)
+
+    def density(self, equilibration: float = 0.2):
+        mass_amu = self.last_atoms().get_masses().sum()
+        v_mean, v_err = self.volume(equilibration)
+        rho = mass_amu / v_mean * _AMU_PER_A3_TO_G_CM3
+        return rho, rho * v_err / v_mean

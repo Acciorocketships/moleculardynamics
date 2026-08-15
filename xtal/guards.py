@@ -1,0 +1,169 @@
+"""Physicality guards. MLIPs fail by returning plausible garbage, not by
+raising — guards are the primary correctness mechanism."""
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import NamedTuple, Optional
+import numpy as np
+from ase import Atoms
+from ase.data import covalent_radii
+from ase.neighborlist import neighbor_list
+from .structure import perpendicular_widths
+from .units import KB
+
+METALS = frozenset("""
+Li Na K Rb Cs Be Mg Ca Sr Ba Sc Ti V Cr Mn Fe Co Ni Cu Zn Y Zr Nb Mo Tc Ru Rh
+Pd Ag Cd Hf Ta W Re Os Ir Pt Au Hg Al Ga In Sn Tl Pb Bi La Ce Pr Nd Sm Eu Gd
+Tb Dy Ho Er Tm Yb Lu
+""".split())
+
+
+class GuardTrip(NamedTuple):
+    guard: str
+    step: int
+    message: str
+
+
+@dataclass
+class GuardConfig:
+    volume_drift: float = 0.25          # |V/V0 - 1|
+    contact_factor: float = 0.7         # x sum covalent radii
+    energy_jump: float = 0.05           # eV/atom per step (production)
+    force_max: float = 50.0             # eV/Å
+    com_factor: float = 10.0            # x sqrt(kB T / M_total)
+    min_width_margin: float = 0.5       # Å on top of 2*cutoff
+    skew_low: float = 40.0              # degrees
+    skew_high: float = 140.0
+    coordination_factor: float = 1.25   # x sum covalent radii = bonded
+    modes: dict = field(default_factory=dict)  # guard -> fail|warn|off
+
+
+class GuardEngine:
+    def __init__(self, config: GuardConfig, *, cutoff: float,
+                 temperature_K: float, atoms0: Atoms):
+        self.cfg = config
+        self.cutoff = cutoff
+        self.warnings: list[str] = []
+        m_total = atoms0.get_masses().sum()
+        self._com_limit = config.com_factor * np.sqrt(KB * max(temperature_K, 1.0) / m_total)
+        self._v0: Optional[float] = None
+        self._last_epot: Optional[float] = None
+        self._natoms = len(atoms0)
+        self._ref_coord = self._coordination(atoms0)
+
+    # -- helpers ------------------------------------------------------------
+    def _mode(self, guard: str) -> str:
+        default = "warn" if guard == "skew" else "fail"
+        return self.cfg.modes.get(guard, default)
+
+    def _emit(self, guard: str, step: int, message: str) -> Optional[GuardTrip]:
+        mode = self._mode(guard)
+        if mode == "off":
+            return None
+        if mode == "warn":
+            self.warnings.append(f"step {step} [{guard}] {message}")
+            return None
+        return GuardTrip(guard, step, message)
+
+    def _metal_indices(self, atoms: Atoms) -> list[int]:
+        return [i for i, s in enumerate(atoms.get_chemical_symbols()) if s in METALS]
+
+    def _coordination(self, atoms: Atoms) -> dict[int, int]:
+        """Per-atom bonded-neighbour counts for metal atoms.
+
+        Must use ase.neighborlist.neighbor_list, not
+        atoms.get_all_distances(mic=True). The latter returns a single
+        nearest-image distance per atom PAIR (an N x N matrix), so it can
+        report at most one bond per atom index no matter how many
+        symmetry-equivalent periodic images of a neighbour lie within
+        bonding range — coordination would be silently capped at
+        N_atoms_in_cell - 1. This is the same bug already found and fixed in
+        xtal/structure.py::_check_hydrogens (primitive-cell diamond counted
+        1 neighbour instead of 4). neighbor_list enumerates every
+        periodic-image bond, giving the true coordination number.
+
+        Bond criterion: d_ij < coordination_factor * (r_i + r_j), matching
+        ASE's per-atom cutoff combination cutoff[i] + cutoff[j].
+        """
+        metals = self._metal_indices(atoms)
+        if not metals:
+            return {}
+        cutoffs = self.cfg.coordination_factor * covalent_radii[atoms.numbers]
+        ii, jj = neighbor_list("ij", atoms, cutoffs)
+        counts = np.bincount(ii, minlength=len(atoms))
+        return {i: int(counts[i]) for i in metals}
+
+    def set_volume_reference(self, v0: float) -> None:
+        self._v0 = v0
+
+    # -- checks -------------------------------------------------------------
+    def check_scalars(self, step: int, row: dict) -> Optional[GuardTrip]:
+        epot = row["epot_ev"]
+        if not np.isfinite(epot):
+            return self._emit("energy", step, f"non-finite energy {epot}")
+        if self._last_epot is not None:
+            jump = abs(epot - self._last_epot) / self._natoms
+            if self._v0 is not None and jump > self.cfg.energy_jump:
+                self._last_epot = epot
+                return self._emit("energy", step, f"|dE| {jump:.3f} eV/atom in one step")
+        self._last_epot = epot
+
+        if self._v0 is not None:
+            drift = abs(row["vol_A3"] / self._v0 - 1.0)
+            if drift > self.cfg.volume_drift:
+                return self._emit("volume_drift", step,
+                                  f"|V/V0 - 1| = {drift:.2f} > {self.cfg.volume_drift}")
+
+        if row["com_speed"] > self._com_limit:
+            return self._emit("com_drift", step,
+                              f"COM speed {row['com_speed']:.2e} > {self._com_limit:.2e}")
+
+        for name in ("alpha", "beta", "gamma"):
+            ang = row[name]
+            if not (self.cfg.skew_low <= ang <= self.cfg.skew_high):
+                return self._emit("skew", step, f"cell angle {name}={ang:.1f} deg")
+        return None
+
+    def check_frame(self, step: int, atoms: Atoms) -> Optional[GuardTrip]:
+        widths = perpendicular_widths(atoms.cell[:])
+        need = 2 * self.cutoff + self.cfg.min_width_margin
+        if widths.min() < need:
+            trip = self._emit("min_image", step,
+                              f"min width {widths.min():.2f} Å < {need:.2f} Å")
+            if trip:
+                return trip
+
+        # CLOSE-CONTACT: nearest-image distance per pair is exactly what's
+        # wanted here (unlike coordination counting above), so
+        # get_all_distances(mic=True) is correct as written.
+        d = atoms.get_all_distances(mic=True)
+        radii = covalent_radii[atoms.numbers]
+        limit = self.cfg.contact_factor * np.add.outer(radii, radii)
+        np.fill_diagonal(d, np.inf)
+        if (d < limit).any():
+            i, j = np.unravel_index(np.argmin(d / limit), d.shape)
+            trip = self._emit("close_contact", step,
+                              f"atoms {i}-{j} at {d[i, j]:.2f} Å "
+                              f"(< {self.cfg.contact_factor} x covalent)")
+            if trip:
+                return trip
+
+        if atoms.calc is not None and "forces" in getattr(atoms.calc, "results", {}):
+            fmax = float(np.abs(atoms.calc.results["forces"]).max())
+            if fmax > self.cfg.force_max:
+                trip = self._emit("force", step, f"max |F| {fmax:.1f} eV/Å")
+                if trip:
+                    return trip
+
+        if self._ref_coord:
+            now = self._coordination(atoms)
+            for i, n0 in self._ref_coord.items():
+                if i in now and now[i] != n0:
+                    trip = self._emit("coordination", step,
+                                      f"metal atom {i} coordination {n0} -> {now[i]}")
+                    if trip:
+                        return trip
+                if i not in now:
+                    trip = self._emit("coordination", step, f"metal atom {i} missing")
+                    if trip:
+                        return trip
+        return None

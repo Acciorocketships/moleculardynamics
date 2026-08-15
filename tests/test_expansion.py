@@ -206,3 +206,155 @@ def test_thermal_expansion_failure_preserves_earlier_stats(monkeypatch, tmp_path
     assert set(res.stats) == {200.0}
     assert len(res.run_dirs) == 1
     assert 400.0 not in res.stats          # loop aborted, never reached 400K
+
+
+def test_thermal_expansion_returns_immediately_on_relax_failure(monkeypatch):
+    """The lines-45-47 early-return branch (relax() itself fails): md() must
+    never be called, and the returned ExpansionResult must carry the
+    relax() failure with no stats/run_dirs collected at all."""
+    def fake_relax(x, model, **kw):
+        return _FakeFailure()
+
+    def fake_md(x, model, *, T, **kw):
+        pytest.fail("md() must not be called when relax() itself already failed")
+
+    monkeypatch.setattr("xtal.analysis.expansion.relax", fake_relax)
+    monkeypatch.setattr("xtal.dynamics.md", fake_md)
+
+    res = thermal_expansion("ignored", "fakemodel", temperatures=(200.0, 300.0, 400.0))
+
+    assert res.failure is not None and res.failure.guard == "fake_guard"
+    assert res.stats == {}
+    assert res.run_dirs == []
+
+
+# -- NaN-error regression coverage (review round 1 CRITICAL finding) --------
+#
+# block_average() (xtal/analysis/lattice.py) returns (mean, nan) whenever
+# fewer than 8 samples survive the equilibration cut -- its
+# `while len(data) >= 8` loop never runs, so `errors_with_nblocks` stays
+# empty. Before the fix, thermal_expansion() only ever floored that error
+# with `max(err, 1e-12)`: `max(nan, 1e-12) is nan` (confirmed interactively:
+# NaN comparisons are always False, so max() keeps its first argument), so
+# the NaN reached `w = 1.0 / errors` inside fit_alpha() unfiltered and
+# crashed `np.polyfit`'s SVD -- uncaught, so thermal_expansion() never
+# returned an ExpansionResult at all. Reached here via the same mocked
+# relax()/dynamics.md() harness as the tests above (per review guidance) --
+# a fake Trajectory can report a NaN error directly, without needing to
+# reproduce block_average's exact <8-sample real-MD trigger condition.
+
+class _StatsTraj:
+    """Like _FakeTraj, but the (mean, error) pair for every cellpar axis
+    and for volume is supplied explicitly per fake run, instead of a single
+    fixed value shared by every temperature -- lets a test build a chain
+    where SOME temperatures report a clean finite error and others report
+    NaN (block_average's real fallback for a too-short production slice)."""
+    def __init__(self, path, cellpar_stats, volume_stats, tag):
+        self.ok = True
+        self.run_dir = RunDir(path)
+        self._cellpar_stats = cellpar_stats
+        self._volume_stats = volume_stats
+        self._tag = tag
+
+    def lattice_parameters(self, equilibration=0.2):
+        return self._cellpar_stats
+
+    def volume(self, equilibration=0.2):
+        return self._volume_stats
+
+    def last_atoms(self):
+        return _Tagged(self._tag)
+
+
+def test_fit_alpha_rejects_fewer_than_three_points():
+    # Matched on message, not just type: numpy.linalg.LinAlgError (what an
+    # unguarded call crashes with further downstream, e.g. on a NaN weight)
+    # is ITSELF a ValueError subclass (confirmed:
+    # numpy.linalg.LinAlgError.__mro__ includes ValueError), so a bare
+    # `pytest.raises(ValueError)` would pass just as "well" on the SVD
+    # crash the reviewer flagged as the actual problem. The message match
+    # is what actually distinguishes "fit_alpha validated its own input and
+    # raised a comprehensible error" from "fit_alpha let numpy's internals
+    # blow up and that exception happened to subclass ValueError."
+    with pytest.raises(ValueError, match=r"at least 3"):
+        fit_alpha([100.0, 200.0], [3.60, 3.61], [0.001, 0.001])
+
+
+def test_fit_alpha_rejects_nan_mean():
+    with pytest.raises(ValueError, match=r"(?i)non-finite mean"):
+        fit_alpha([100.0, 200.0, 300.0], [3.60, float("nan"), 3.62],
+                 [0.001, 0.001, 0.001])
+
+
+def test_fit_alpha_rejects_nan_error():
+    with pytest.raises(ValueError, match=r"(?i)non-finite error"):
+        fit_alpha([100.0, 200.0, 300.0], [3.60, 3.61, 3.62],
+                 [0.001, float("nan"), 0.001])
+
+
+def test_thermal_expansion_drops_nan_points_and_records_excluded(monkeypatch, tmp_path):
+    """A 4-temperature series where exactly one point (300K) reports a NaN
+    error on every axis and on volume -- everything else clean. Must NOT
+    raise; must fit the surviving 3 points; must name 300.0 as excluded."""
+    a0, slope = 3.6, 4.0e-5
+
+    def fake_relax(x, model, **kw):
+        return _Tagged("relaxed")
+
+    def fake_md(x, model, *, T, **kw):
+        d = tmp_path / f"run-{T}"
+        d.mkdir()
+        nan = (T == 300.0)
+        err = float("nan") if nan else 0.001
+        verr = float("nan") if nan else 0.01
+        a_val = a0 + slope * (T - 300.0)
+        cellpars = {ax: (a_val, err) for ax in ("a", "b", "c", "alpha", "beta", "gamma")}
+        vol = (a_val ** 3, verr)
+        return _StatsTraj(d, cellpars, vol, f"T{T}")
+
+    monkeypatch.setattr("xtal.analysis.expansion.relax", fake_relax)
+    monkeypatch.setattr("xtal.dynamics.md", fake_md)
+
+    res = thermal_expansion("ignored", "fakemodel",
+                            temperatures=(100.0, 200.0, 300.0, 400.0))
+
+    assert res.failure is None
+    assert set(res.stats) == {100.0, 200.0, 300.0, 400.0}   # every point kept in stats
+    assert set(res.alphas) == {"a", "b", "c"}                # fit ran on the 3 clean points
+    for alpha, err in res.alphas.values():
+        assert np.isfinite(alpha) and np.isfinite(err)
+    assert res.alpha_volumetric is not None
+    assert np.isfinite(res.alpha_volumetric[0]) and np.isfinite(res.alpha_volumetric[1])
+    for axis in ("a", "b", "c", "volume"):
+        assert res.excluded[axis] == [300.0]
+
+
+def test_thermal_expansion_skips_axis_fit_when_too_few_reliable_points(monkeypatch, tmp_path):
+    """3 temperatures, only the middle one (300K) has a finite error -- 1
+    reliable point is below fit_alpha's >=3 floor, so the axis (and volume)
+    fit must be skipped, NOT attempted with a floored/garbage weight. stats
+    stay populated for all 3 temperatures regardless."""
+    def fake_relax(x, model, **kw):
+        return _Tagged("relaxed")
+
+    def fake_md(x, model, *, T, **kw):
+        d = tmp_path / f"run-{T}"
+        d.mkdir()
+        nan = (T != 300.0)
+        err = float("nan") if nan else 0.001
+        cellpars = {ax: (3.6, err) for ax in ("a", "b", "c", "alpha", "beta", "gamma")}
+        vol = (3.6 ** 3, err)
+        return _StatsTraj(d, cellpars, vol, f"T{T}")
+
+    monkeypatch.setattr("xtal.analysis.expansion.relax", fake_relax)
+    monkeypatch.setattr("xtal.dynamics.md", fake_md)
+
+    res = thermal_expansion("ignored", "fakemodel", temperatures=(200.0, 300.0, 400.0))
+
+    assert res.failure is None
+    assert set(res.stats) == {200.0, 300.0, 400.0}     # every point still recorded
+    assert res.alphas == {}                             # only 1/3 reliable -- fit skipped
+    assert res.nonlinear == {}
+    assert res.alpha_volumetric is None
+    for axis in ("a", "b", "c", "volume"):
+        assert set(res.excluded[axis]) == {200.0, 400.0}

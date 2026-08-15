@@ -3,17 +3,51 @@ honest uncertainties; non-linearity flagged, not silently fitted through."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 import numpy as np
-from ..guards import GuardConfig
 from ..relax import relax
-from ..results import RunFailure, Trajectory
+from ..results import RunFailure
 
 _AXES = ("a", "b", "c")
 
 
 def fit_alpha(temperatures, means, errors) -> tuple[float, float, float]:
+    """Weighted linear fit of a lattice-parameter (or volume) time series
+    across temperature, returning a RELATIVE expansion coefficient: the
+    fitted slope divided by the fit's value AT THE REFERENCE TEMPERATURE --
+    the middle element of `temperatures` by position, `T[len(T) // 2]`, not
+    by value (callers are expected to pass `temperatures` already sorted,
+    as thermal_expansion() does) -- because thermal expansion is
+    conventionally reported as a fractional change per kelvin, not an
+    absolute one.
+
+    Raises ValueError, naming the problem, for any input that would
+    otherwise reach numpy's polyfit/SVD in a state it cannot handle:
+    fewer than 3 points (the fit is underdetermined for a weighted line +
+    its covariance), or any non-finite (NaN/inf) mean or error. This is a
+    boundary check on fit_alpha's own contract -- a caller (thermal_
+    expansion() or anyone else) is expected to have already dropped
+    unreliable points (e.g. wherever block_average's <8-sample fallback
+    reported a NaN error) before calling this; a bad call here should fail
+    with a comprehensible message, not a numpy.linalg.LinAlgError several
+    stack frames deep (LinAlgError is itself a ValueError subclass, so a
+    NaN weight silently "satisfies" a bare `except ValueError` even though
+    the resulting fit -- or crash -- was never actually validated).
+
+    Returns (alpha, alpha_err, chi2_red):
+      alpha      -- relative expansion coefficient, 1/K
+      alpha_err  -- its propagated uncertainty, 1/K
+      chi2_red   -- reduced chi-squared of the fit (dof = N - 2), flagging
+                    non-linearity rather than silently fitting through it
+    """
     T = np.asarray(temperatures, float)
     y = np.asarray(means, float)
-    w = 1.0 / np.asarray(errors, float)
+    e = np.asarray(errors, float)
+    if T.size < 3:
+        raise ValueError(f"fit_alpha needs at least 3 points, got {T.size}")
+    if not np.all(np.isfinite(y)):
+        raise ValueError("fit_alpha received a non-finite mean")
+    if not np.all(np.isfinite(e)):
+        raise ValueError("fit_alpha received a non-finite error")
+    w = 1.0 / e
     coeffs, cov = np.polyfit(T, y, 1, w=w, cov="unscaled")
     slope, slope_err = coeffs[0], float(np.sqrt(cov[0, 0]))
     ref = float(np.polyval(coeffs, T[len(T) // 2]))
@@ -31,6 +65,30 @@ class ExpansionResult:
     failure: RunFailure | None = None
     run_dirs: list = field(default_factory=list)
     nonlinear: dict = field(default_factory=dict)   # axis -> bool
+    excluded: dict = field(default_factory=dict)    # axis/"volume" -> [T, ...] dropped (non-finite stat)
+
+
+def _finite_series(good_T, stat_at):
+    """Keep only the (T, mean, error) triples with a FINITE mean AND
+    error -- block_average() (xtal/analysis/lattice.py) returns (mean,
+    nan) whenever fewer than 8 samples survive the equilibration cut, and
+    that NaN must never reach fit_alpha's weight (1/error) silently. A
+    genuinely zero (not NaN) error is real -- e.g. an exactly-unchanging
+    NVT cell -- and is floored to 1e-12 here, same as before; only actual
+    non-finite values are dropped.
+
+    Returns (kept_T, means, errs, dropped_T).
+    """
+    kept_T, means, errs, dropped_T = [], [], [], []
+    for T in good_T:
+        m, e = stat_at(T)
+        if np.isfinite(m) and np.isfinite(e):
+            kept_T.append(T)
+            means.append(m)
+            errs.append(max(e, 1e-12))
+        else:
+            dropped_T.append(T)
+    return kept_T, means, errs, dropped_T
 
 
 def thermal_expansion(x, model: str,
@@ -59,15 +117,26 @@ def thermal_expansion(x, model: str,
         current = out.last_atoms()
 
     good_T = sorted(result.stats)
-    if len(good_T) >= 3:
-        for axis in _AXES:
-            means = [result.stats[T][axis][0] for T in good_T]
-            errs = [max(result.stats[T][axis][1], 1e-12) for T in good_T]
-            alpha, err, chi2 = fit_alpha(good_T, means, errs)
+    # Filtered independently per axis (and for volume): a point unreliable
+    # on one quantity is not necessarily unreliable on another, so each fit
+    # only ever sees the points that are actually usable for IT, and
+    # `excluded` records exactly what each fit dropped and why -- a 5-point
+    # series silently fitted on 3 points is exactly the failure mode this
+    # is here to prevent.
+    for axis in _AXES:
+        kept_T, means, errs, dropped_T = _finite_series(
+            good_T, lambda T, axis=axis: result.stats[T][axis])
+        if dropped_T:
+            result.excluded[axis] = dropped_T
+        if len(kept_T) >= 3:
+            alpha, err, chi2 = fit_alpha(kept_T, means, errs)
             result.alphas[axis] = (alpha, err)
             result.nonlinear[axis] = chi2 > 4.0
-        vmeans = [vols[T][0] for T in good_T]
-        verrs = [max(vols[T][1], 1e-12) for T in good_T]
-        av, averr, _ = fit_alpha(good_T, vmeans, verrs)
+
+    kept_T, vmeans, verrs, dropped_T = _finite_series(good_T, lambda T: vols[T])
+    if dropped_T:
+        result.excluded["volume"] = dropped_T
+    if len(kept_T) >= 3:
+        av, averr, _ = fit_alpha(kept_T, vmeans, verrs)
         result.alpha_volumetric = (av, averr)
     return result

@@ -43,11 +43,19 @@ def test_npt_flip_is_upper_triangular_and_involutive():
     f = npt_flip(a)
     assert is_upper_triangular(f.cell[:])
     back = npt_flip(f)
-    assert np.allclose(back.cell[:], a.cell[:], atol=1e-12)
-    assert np.allclose(back.positions, a.positions, atol=1e-12)
-    assert np.allclose(back.get_velocities(), a.get_velocities(), atol=1e-12)
+    assert np.array_equal(back.cell[:], a.cell[:])
+    assert np.array_equal(back.positions, a.positions)
+    assert np.array_equal(back.get_velocities(), a.get_velocities())
     # same crystal: distance matrix invariant under the relabeling
     assert np.allclose(f.get_all_distances(mic=True), a.get_all_distances(mic=True), atol=1e-8)
+
+
+def test_npt_flip_preserves_no_momenta():
+    """npt_flip on atoms without velocities must not introduce a momenta array."""
+    a = standard_cell(triclinic_atoms())
+    assert 'momenta' not in a.arrays
+    f = npt_flip(a)
+    assert 'momenta' not in f.arrays
 
 
 def test_make_supercell_scales_widths():

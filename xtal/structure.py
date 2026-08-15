@@ -36,10 +36,9 @@ def npt_flip(atoms: Atoms) -> Atoms:
     and coordinates (x,y,z)->(z,y,x). Same crystal, no floating-point rotation.
     Velocities are cartesian: their components flip too."""
     out = atoms.copy()
-    frac = atoms.get_scaled_positions(wrap=False)
     out.set_cell(atoms.cell[:][::-1, ::-1], scale_atoms=False)
-    out.set_scaled_positions(frac[:, ::-1])
-    if atoms.get_velocities() is not None:
+    out.positions = atoms.positions[:, ::-1]
+    if 'momenta' in atoms.arrays:
         out.set_velocities(atoms.get_velocities()[:, ::-1])
     return out
 

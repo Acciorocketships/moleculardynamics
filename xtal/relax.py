@@ -7,7 +7,7 @@ from ase.optimize import FIRE
 from .guards import GuardConfig, GuardEngine
 from .models import get_calculator, get_spec
 from .results import Provenance, RunFailure, RunResult
-from .structure import spacegroup_of, standard_cell
+from .structure import spacegroup_of, standard_cell, without_fixcom
 from .units import to_ase_pressure, to_gpa
 
 
@@ -59,6 +59,12 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     """
     cfg = guard_config or GuardConfig()
     atoms = standard_cell(as_atoms(x))
+    # relax() must never inherit an active FixCom left over from a prior
+    # md() call (init_velocities=True) on this same structure -- it never
+    # sets one of its own, but Atoms.copy() and the trajectory/extxyz
+    # round-trip both carry a stale one forward otherwise. See
+    # structure.without_fixcom for why that's not cosmetic.
+    atoms = without_fixcom(atoms)
 
     provenance = Provenance.collect(
         atoms, model=model,

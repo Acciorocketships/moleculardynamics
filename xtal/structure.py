@@ -2,7 +2,32 @@
 from __future__ import annotations
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixCom
 from ase.geometry import cellpar_to_cell
+
+
+def without_fixcom(atoms: Atoms) -> Atoms:
+    """Return a copy of atoms with any ase.constraints.FixCom instances
+    removed, leaving every other constraint (FixAtoms, FixSymmetry, ...)
+    untouched -- filtered by type, never a blanket clear.
+
+    FixCom is xtal.dynamics.md()'s own internal mechanism for holding the
+    center of mass exactly stationary once Stationary() has zeroed it; it
+    is not meant to be user-visible state. Atoms.copy() deep-copies
+    constraints, and ASE's trajectory/extxyz formats round-trip them too,
+    so without stripping it explicitly at the right boundaries, an active
+    FixCom silently survives into every value handed back to a caller
+    (Trajectory.last_atoms(), RunFailure.atoms, a run's persisted frames)
+    and into any later call that structure flows into (a chained md(), a
+    relax()). That is not cosmetic: a stale FixCom routes any later
+    atoms.set_velocities(...) through its adjust_momenta, silently
+    annihilating a caller-supplied COM velocity before md() -- or the
+    com_drift guard -- is even entered.
+    """
+    out = atoms.copy()
+    kept = [c for c in out.constraints if not isinstance(c, FixCom)]
+    out.set_constraint(kept)
+    return out
 
 
 def standard_cell(atoms: Atoms) -> Atoms:

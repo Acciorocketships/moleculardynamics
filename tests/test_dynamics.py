@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 import ase.io
 from ase import Atoms
+from ase.constraints import FixAtoms, FixCom
 from xtal.dynamics import md
 from xtal.guards import GuardConfig
 from xtal.relax import relax
@@ -158,3 +159,61 @@ def test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities(cu):
         frames = list(traj)
     assert len(frames) == 1                            # not duplicated
     assert np.allclose(frames[0].get_momenta(), 0.0)    # save_velocities honored
+
+
+def test_md_output_atoms_carry_no_fixcom(cu):
+    """Review round 2: FixCom is md()'s own internal mechanism (holds the
+    COM at zero once Stationary() zeroes it, init_velocities=True -- the
+    default). It must never be user-visible state. Atoms.copy() and the
+    trajectory round-trip both carry constraints forward, so unless every
+    frame-writing and return path explicitly strips it, a completed run's
+    own output comes back with an active FixCom attached.
+    """
+    t = short_md(relax(cu, "emt"))
+    assert t.ok
+    assert not any(isinstance(c, FixCom) for c in t.last_atoms().constraints)
+
+
+def test_stale_fixcom_does_not_survive_into_next_call(cu):
+    """The actual leak this finding was about, reproduced end to end: feed
+    one md() run's output straight into a second md() call that supplies
+    its own velocities (init_velocities=False, the warm-restart/chaining
+    path). Without stripping FixCom at md()'s entry point, `last1` above
+    still carries the FIRST run's FixCom; last1.set_velocities(v) routes
+    through Atoms.set_momenta(..., apply_constraint=True) -> that stale
+    constraint's adjust_momenta, which silently zeroes the injected 0.5
+    coherent bulk velocity back to ~0 before the second md() call is even
+    entered -- so the com_drift guard never sees anything to catch. This
+    is exactly the failure mode Deviation B's fix (FixCom in md()) was
+    supposed to prevent, reached through a different path (a stale
+    constraint erasing the drift instead of a live one never being applied
+    at all).
+    """
+    out1 = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=50,
+              warmup_steps=0, sample_interval=50, seed=1,
+              guard_config=_BULK_CU_GUARD, name="leak1")
+    assert out1.ok
+    last1 = out1.last_atoms()
+    v = np.zeros((len(last1), 3))
+    v[:, 0] = 0.5                              # coherent bulk motion, huge
+    last1.set_velocities(v)
+    out2 = md(last1, "emt", ensemble="NVE", T=300.0, steps=200,
+              warmup_steps=0, sample_interval=50, seed=1, init_velocities=False,
+              guard_config=_BULK_CU_GUARD, name="leak2")
+    assert not out2.ok and out2.guard == "com_drift"
+
+
+def test_user_constraint_survives_md_call(cu):
+    """Guard against over-broad stripping in the opposite direction:
+    without_fixcom() (and md()'s own FixCom attachment, which must APPEND
+    rather than replace via set_constraint()) must filter by type, never
+    blanket-clear. FixAtoms is a convenient, unrelated constraint that has
+    nothing to do with FixCom and must come back unchanged.
+    """
+    x = cu.copy()
+    x.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    t = short_md(x, warmup_steps=0, steps=20, sample_interval=20)
+    assert t.ok
+    fixed = [c for c in t.last_atoms().constraints if isinstance(c, FixAtoms)]
+    assert len(fixed) == 1
+    assert list(fixed[0].index) == [0, 1, 2]

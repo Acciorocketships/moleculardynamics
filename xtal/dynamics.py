@@ -21,7 +21,7 @@ from .guards import GuardConfig, GuardEngine
 from .models import get_calculator, get_spec
 from .relax import as_atoms
 from .results import Provenance, RunDir, RunFailure, SCALAR_FIELDS, Trajectory
-from .structure import ensure_min_image, standard_cell
+from .structure import ensure_min_image, standard_cell, without_fixcom
 from .units import FS, KB, pressure_from_stress
 
 
@@ -132,7 +132,13 @@ class _Logger:
         trip = self.engine.check_scalars(self.step, row)
         frame_written = False
         if trip is None and self.step % self.sample == 0:
-            frame = ua.copy()
+            # without_fixcom() both copies (so the live, still-running
+            # self.atoms is never mutated) and strips any internal FixCom
+            # constraint -- persisted frames must come back clean, since
+            # Trajectory.last_atoms()/.frames() read straight from this
+            # file and a stale FixCom would silently corrupt any later
+            # atoms.set_velocities() call downstream of them.
+            frame = without_fixcom(ua)
             if not self.save_velocities:
                 frame.set_momenta(np.zeros((len(frame), 3)))
             self.traj.write(frame)
@@ -151,7 +157,7 @@ class _Logger:
             # this second copy was never zeroed.
             self.flush()
             if not frame_written:
-                offending = self.user_view(self.atoms).copy()
+                offending = without_fixcom(self.user_view(self.atoms))
                 if not self.save_velocities:
                     offending.set_momenta(np.zeros((len(offending), 3)))
                 self.traj.write(offending)
@@ -187,6 +193,13 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         raise ValueError(f"unknown ensemble {ensemble!r}")
 
     atoms = standard_cell(as_atoms(x))
+    # A prior md() call (init_velocities=True) may have left an active
+    # FixCom on this exact structure -- Atoms.copy() and the trajectory/
+    # extxyz round-trip both carry it forward. It must not survive into
+    # THIS call: this call's own init_velocities setting decides whether a
+    # FixCom gets (re-)applied below, not whatever the input happened to
+    # be carrying.
+    atoms = without_fixcom(atoms)
     spec = get_spec(model)
     atoms = ensure_min_image(atoms, spec.cutoff)
     seed = int(np.random.default_rng().integers(2**31)) if seed is None else int(seed)
@@ -209,10 +222,15 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         MaxwellBoltzmannDistribution(atoms, temperature_K=T, rng=rng)
         Stationary(atoms)   # mandatory COM zeroing; NO ZeroRotation under PBC
                              # -- rigid rotation is not a free mode under PBC.
-        # FixCom then holds that zero exactly (adjust_momenta zeroes COM
-        # velocity, adjust_positions pins COM position -- checked against
-        # ASE's actual source, not assumed) for the rest of the run.
-        # Needed alongside fixcm=False on the Langevin thermostats below:
+        # FixCom then holds that zero exactly for the rest of the run:
+        # adjust_momenta zeroes COM velocity every step, and
+        # adjust_positions recomputes the center of mass from the CURRENT
+        # state each step and shifts new positions to match it -- not a
+        # value cached once at attach time -- which nets out, over the
+        # whole run, to pinning the COM at wherever it was the moment this
+        # constraint was attached (checked against ASE's actual source,
+        # not assumed). Needed alongside fixcm=False on the Langevin
+        # thermostats below:
         # Stationary() only zeroes COM once, but Langevin's independent
         # per-atom random kicks are a real random walk in COM velocity
         # (measured: ~0.007 native-units COM speed over 5000 steps on the
@@ -233,7 +251,14 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         # gets to see it, curing exactly the condition that guard exists to
         # catch instead of reporting it. A caller who explicitly supplies
         # velocities is asserting they know what they're doing with them.
-        atoms.set_constraint(FixCom())
+        #
+        # set_constraint() REPLACES the whole constraint list (confirmed
+        # against ASE source), not appends -- passing bare FixCom() here
+        # would silently discard any other constraint already on this
+        # structure (a user's FixAtoms, surviving the without_fixcom()
+        # strip above precisely because it isn't a FixCom). Rebuild the
+        # full list explicitly instead.
+        atoms.set_constraint(atoms.constraints + [FixCom()])
 
     engine = GuardEngine(guard_config or GuardConfig(), cutoff=spec.cutoff,
                          temperature_K=T, atoms0=atoms)
@@ -299,7 +324,7 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
             {"status": "failed", "guard": guard_trip.guard,
              "step": guard_trip.step, "message": guard_trip.message}))
         return RunFailure(guard=guard_trip.guard, step=guard_trip.step,
-                          message=guard_trip.message, atoms=atoms.copy(),
+                          message=guard_trip.message, atoms=without_fixcom(atoms),
                           provenance=provenance, run_dir=run_dir)
 
     for w in engine.warnings:

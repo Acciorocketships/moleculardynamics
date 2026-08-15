@@ -108,12 +108,15 @@ def main(argv: list[str] | None = None) -> int:
                                  md_steps=args.md_steps)
         print(merge_scorecard(sorted(Path(args.out).glob("*.json")),
                               out_path=Path(args.out) / "scorecard.md"))
-        # A model whose package isn't installed here is recorded and
-        # skipped, not fatal (see xtal/validation/harness.py) -- this batch
-        # is only a real failure if NOTHING in it could actually be run.
-        if not any(r.get("md_status") not in (None, "unavailable") for r in reports):
-            print("no requested model could be imported in this environment",
-                  file=sys.stderr)
+        # A model whose package isn't installed, or a reference CIF that
+        # hasn't been curated, is recorded and skipped, not fatal (see
+        # xtal/validation/harness.py) -- this batch is only a real failure
+        # if NOTHING in it could actually be run.
+        _DID_NOT_RUN = (None, "unavailable", "missing_reference")
+        if not any(r.get("md_status") not in _DID_NOT_RUN for r in reports):
+            print("nothing in this batch could be run (see the guard/status "
+                  "column for why -- an uninstalled model package, a "
+                  "missing reference CIF, or both)", file=sys.stderr)
             return 1
         return 0
 

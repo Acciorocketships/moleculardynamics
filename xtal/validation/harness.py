@@ -14,13 +14,28 @@ parameter for it. See tests/test_harness.py for the coordination-guard
 workaround this project's bulk-Cu fixtures need, applied the same way here.
 
 Because most machines only ever have a subset of those ML potential
-packages installed, validate_structure() catches the ImportError from an
-uninstalled model's get_calculator() call (raised deep inside relax()) and
-records it as an "unavailable" row instead of letting it propagate. That is
-what keeps run_validation()'s batch over a --models list going past
-whichever uninstalled model happens to sort first, instead of dying on it
-and silently never running anything after it -- the normal case on a
-partially-provisioned machine, not an edge case.
+packages installed, validate_structure() catches the ModuleNotFoundError
+from an uninstalled model's get_calculator() call (raised deep inside
+relax()) and records it as an "unavailable" row instead of letting it
+propagate. That is what keeps run_validation()'s batch over a --models
+list going past whichever uninstalled model happens to sort first, instead
+of dying on it and silently never running anything after it -- the normal
+case on a partially-provisioned machine, not an edge case. Deliberately
+narrow (ModuleNotFoundError, not the broader ImportError): a package that
+IS present but broken -- e.g. installed against an incompatible torch,
+raising a plain ImportError from somewhere inside its own import chain --
+is a real problem with this environment and should surface loudly, not get
+filed under the same "routine, expected" status as "not installed here".
+
+Symmetrically, validate_structure() also catches the FileNotFoundError
+load_reference() raises for any reference entry whose CIF hasn't been
+curated yet (see xtal/validation/data/README.md -- as of this writing,
+every source="cod" entry is in that state) and records a distinct
+"missing_reference" row instead of propagating. This is a different
+condition from "unavailable" -- the model would work fine, it's the
+reference data that's absent -- so it gets its own status string rather
+than reusing "unavailable"; a caller needs to be able to tell "install the
+package" apart from "curate the CIF" at a glance.
 """
 from __future__ import annotations
 import json
@@ -43,24 +58,42 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
     from ..models import get_spec
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    atoms = load_reference(entry, cutoff=get_spec(model).cutoff)
-    reference = entry.expected_cellpar or tuple(atoms.cell.cellpar())
 
     report = {"model": model, "structure": entry.name, "guard": None,
               "relax_converged": None, "relax_cell_err_pct": None,
               "md_status": None, "md_cell_err_pct": None}
 
+    def _write(**updates) -> dict:
+        report.update(**updates)
+        (out_dir / f"{model}__{entry.name}.json").write_text(json.dumps(report, indent=2))
+        return report
+
+    try:
+        atoms = load_reference(entry, cutoff=get_spec(model).cutoff)
+    except FileNotFoundError as exc:
+        # This entry's CIF hasn't been curated into the repo yet (every
+        # source="cod" entry, as of this writing -- see
+        # xtal/validation/data/README.md). Not this model's problem and
+        # not fatal to the rest of the batch: record it and move on, same
+        # spirit as the unavailable-model handling below, but a distinct
+        # status -- "the reference data is missing" is a different problem
+        # from "the model package is missing", and a caller needs to be
+        # able to tell them apart.
+        return _write(md_status="missing_reference", guard=str(exc))
+
+    reference = entry.expected_cellpar or tuple(atoms.cell.cellpar())
+
     try:
         r = relax(atoms, model)
-    except ImportError as exc:
+    except ModuleNotFoundError as exc:
         # The requested model's package (mace-torch, chgnet, orb-models,
         # mattersim, ...) isn't importable in THIS environment -- these
         # packages pin conflicting torch versions and are routinely
         # installed in separate environments (see module docstring), so
         # "not installed here" is an expected, ordinary outcome, not a
-        # crash. get_spec/model_version above are pure registry lookups
-        # that never import the model's package, so the import failure can
-        # only originate here, inside relax() -> get_calculator() ->
+        # crash. get_spec above is a pure registry lookup that never
+        # imports the model's package, so the import failure can only
+        # originate here, inside relax() -> get_calculator() ->
         # spec.make(). Recording it as an "unavailable" row and returning
         # (rather than letting the exception propagate) is what lets
         # run_validation()'s list comprehension keep going through the
@@ -68,10 +101,11 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
         # model happens to sort first -- exactly the batch this per-(model,
         # structure) JSON layout exists to support merging back together
         # later via merge_scorecard(), once each model's own environment
-        # has produced its own JSONs.
-        report.update(md_status="unavailable", guard=str(exc))
-        (out_dir / f"{model}__{entry.name}.json").write_text(json.dumps(report, indent=2))
-        return report
+        # has produced its own JSONs. Deliberately NOT the broader
+        # ImportError: a package that's present but broken (e.g. built
+        # against an incompatible torch) should surface loudly as a real
+        # problem, not get silently filed under "routine, not installed".
+        return _write(md_status="unavailable", guard=str(exc))
 
     if not r.ok:
         report.update(md_status="failed", guard=r.guard)
@@ -88,17 +122,17 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
         else:
             report.update(md_status="failed", guard=out.guard)
 
-    (out_dir / f"{model}__{entry.name}.json").write_text(json.dumps(report, indent=2))
-    return report
+    return _write()
 
 
 def run_validation(models: list[str], tag: str = "smoke",
                    out_dir="scorecard", md_steps: int = 20_000) -> list[dict]:
     """Run every (model, structure) pair for `tag`, one JSON each.
 
-    An uninstalled model does not abort the batch -- validate_structure()
-    catches that per pair and records an "unavailable" row instead, so
-    every other (model, structure) pair still gets a chance to run.
+    Neither an uninstalled model nor a missing reference CIF aborts the
+    batch -- validate_structure() catches each per pair and records an
+    "unavailable" or "missing_reference" row instead, so every other
+    (model, structure) pair still gets a chance to run.
     """
     return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir)
             for m in models for e in get_references(tag)]

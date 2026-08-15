@@ -86,25 +86,28 @@ This relaxes and runs 300 K NPT on each reference structure in the chosen
 set, compares the resulting cell parameters against the deposited
 experimental cell, and writes one JSON per (model, structure) plus a merged
 Markdown scorecard — so before picking a model for real work you can check
-it against evidence instead of reputation. If a requested model's package
-isn't installed, that row is recorded as `unavailable` rather than aborting
-the batch; the command only exits non-zero if nothing in the batch could be
-run at all.
+it against evidence instead of reputation. Two kinds of "can't run this
+one" are handled without aborting the batch, each recorded as its own
+`md_status` so you can tell them apart at a glance: a requested model
+whose package isn't installed is recorded `unavailable`; a reference
+structure with no curated CIF (see below) is recorded
+`missing_reference`. The command only exits non-zero if *nothing* in the
+batch could actually be run.
 
 **Current status: no experimental reference CIFs are bundled with this repo
 yet.** `xtal/validation/references.py` defines the reference set (`mgo`,
 `quartz`, `urea`, `naphthalene`, `calcite`, `mof5`, `cu_acac2`), but the
 `--set smoke`/`--set full` entries need curated CIFs from the
 Crystallography Open Database that haven't been added (see
-`xtal/validation/data/README.md` for the curation procedure) — running
-against them today raises a clear `FileNotFoundError` naming the missing
-file, rather than silently skipping or fabricating a reference. `--set test`
-runs today, against a small built-in synthetic Cu cell; it exercises the
-harness itself, not a real model-vs-experiment comparison. In short: this
-engine has the machinery to be validated against experiment, but that
-comparison has not actually been run yet — don't take "the validation
-harness exists" as "the results have been checked against experimental
-data."
+`xtal/validation/data/README.md` for the curation procedure). Concretely:
+running the command above **today** relaxes nothing and reports every row
+as `missing_reference` with the missing filename in its message, and exits
+non-zero — a readable status, not a crash. `--set test` runs today, against
+a small built-in synthetic Cu cell; it exercises the harness itself, not a
+real model-vs-experiment comparison. In short: this engine has the
+machinery to be validated against experiment, but that comparison has not
+actually been run yet — don't take "the validation harness exists" as "the
+results have been checked against experimental data."
 
 ## Testing
 

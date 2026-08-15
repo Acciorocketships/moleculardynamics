@@ -66,6 +66,29 @@ def test_cli_md(cu, tmp_path, capsys):
     assert "runs" in capsys.readouterr().out
 
 
+def test_cli_md_reports_guard_trip_cleanly(tmp_path, capsys, monkeypatch):
+    """Same guard-trip contract as relax (see
+    test_cli_relax_reports_guard_trip_cleanly), exercised through md: a
+    guard trip must come back as a clean non-zero exit with a readable
+    message, never a traceback. The same overlapping-atoms structure (two
+    Cu atoms 0.3 A apart) blows up EMT's energy within the first couple of
+    steps once dynamics starts, tripping the energy guard -- no ML
+    potential needed."""
+    monkeypatch.chdir(tmp_path)
+    a = 11.0
+    atoms = Atoms("Cu2", positions=[[0, 0, 0], [0.3, 0, 0]],
+                  cell=[a, a, a], pbc=True)
+    p = tmp_path / "overlap.extxyz"
+    ase.io.write(str(p), atoms)
+    code = main(["md", str(p), "--model", "emt", "--ensemble", "NVT",
+                 "--steps", "200", "--warmup-steps", "0",
+                 "--sample-interval", "20", "--seed", "1"])
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "guard=" in out
+    assert "Traceback" not in out
+
+
 def test_cli_scorecard(tmp_path, capsys):
     j = tmp_path / "emt__x.json"
     j.write_text(json.dumps({"model": "emt", "structure": "x",
@@ -104,3 +127,25 @@ def test_cli_validate_all_unavailable_exits_nonzero(tmp_path, monkeypatch):
     code = main(["validate", "--models", "chgnet", "--set", "test",
                  "--out", str(out_dir), "--md-steps", "50"])
     assert code != 0
+
+
+def test_cli_validate_smoke_set_reports_missing_reference_cleanly(tmp_path, capsys, monkeypatch):
+    """This is the README's own flagship example (`xtal validate --set
+    smoke`) -- none of the smoke set's reference CIFs are curated into
+    this repo yet (see xtal/validation/data/README.md), so every row comes
+    back "missing_reference" and nothing at all could be run. That must
+    still be a clean, readable non-zero exit -- not a raw FileNotFoundError
+    traceback, even though emt itself is installed and would otherwise
+    work fine."""
+    monkeypatch.chdir(tmp_path)
+    out_dir = tmp_path / "scorecard"
+    code = main(["validate", "--models", "emt", "--set", "smoke",
+                 "--out", str(out_dir), "--md-steps", "50"])
+    assert code != 0
+    out = capsys.readouterr().out
+    assert "missing_reference" in out
+    assert "Traceback" not in out
+    jsons = sorted(out_dir.glob("*.json"))
+    assert len(jsons) == 3  # mgo, urea, cu_acac2
+    for p in jsons:
+        assert json.loads(p.read_text())["md_status"] == "missing_reference"

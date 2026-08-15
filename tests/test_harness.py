@@ -132,3 +132,73 @@ def test_merge_scorecard_renders_unavailable_row_without_crashing(tmp_path):
     assert "chgnet" in table
     assert "unavailable" in table
     assert (tmp_path / "scorecard.md").exists()
+
+
+def test_unavailable_row_not_confused_with_a_broken_install(tmp_path, monkeypatch):
+    """The catch in validate_structure() is narrow (ModuleNotFoundError),
+    not the broader ImportError -- a package that IS installed but broken
+    (e.g. against an incompatible torch, raising a plain ImportError deep
+    in its own import chain) is a real environment problem and must
+    propagate, not get filed under the same routine "unavailable" status
+    as "not installed here". This is the review round 1 correction: the
+    original fix caught ImportError, which is too broad. A temporary
+    registry entry (removed automatically by monkeypatch) keeps this from
+    touching the real "chgnet" spec other tests rely on."""
+    from xtal.models import MODELS, ModelSpec
+
+    def _broken(device, dtype):
+        raise ImportError("chgnet is installed but torch is incompatible")
+
+    broken_spec = ModelSpec("chgnet_broken", 6.0, "none", "chgnet", _broken)
+    monkeypatch.setitem(MODELS, "chgnet_broken", broken_spec)
+
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    with pytest.raises(ImportError, match="incompatible"):
+        validate_structure("chgnet_broken", entry, md_steps=50,
+                           out_dir=tmp_path / "scorecard")
+
+
+# -- known defect (review round 2): a missing reference CIF used to raise
+# a raw FileNotFoundError out of validate_structure(), the same way an
+# uninstalled model used to raise ModuleNotFoundError above. Every
+# source="cod" entry (mgo, urea, cu_acac2 in the "smoke" set) has no
+# curated CIF in this repo yet -- see xtal/validation/data/README.md --
+# so this is not a contrived edge case, it's what running the README's own
+# flagship `xtal validate --set smoke` example does today.
+def test_run_validation_records_missing_reference_without_raising(tmp_path):
+    reports = run_validation(["emt"], tag="smoke",
+                             out_dir=tmp_path / "scorecard", md_steps=50)
+    assert len(reports) == 3  # mgo, urea, cu_acac2 -- the smoke-tagged entries
+    assert all(r["md_status"] == "missing_reference" for r in reports)
+    assert all(r["model"] == "emt" for r in reports)
+    assert {r["structure"] for r in reports} == {"mgo", "urea", "cu_acac2"}
+    for r in reports:
+        assert r["relax_converged"] is None
+        assert r["relax_cell_err_pct"] is None
+        assert (tmp_path / "scorecard" / f"emt__{r['structure']}.json").exists()
+
+
+def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path):
+    """A caller must be able to tell "go curate a CIF" apart from "go pip
+    install a package" from the status string alone -- they are different
+    problems with different fixes, so "missing_reference" must not collapse
+    into "unavailable" (or vice versa)."""
+    entry = next(e for e in REFERENCES if e.name == "mgo")  # cod, uncurated
+    missing_ref = validate_structure("emt", entry, md_steps=50,
+                                     out_dir=tmp_path / "scorecard")
+    cu_test = next(e for e in REFERENCES if e.name == "cu_test")  # builtin
+    unavailable = validate_structure("chgnet", cu_test, md_steps=50,
+                                     out_dir=tmp_path / "scorecard")
+    assert missing_ref["md_status"] == "missing_reference"
+    assert unavailable["md_status"] == "unavailable"
+    assert missing_ref["md_status"] != unavailable["md_status"]
+
+
+def test_merge_scorecard_renders_missing_reference_row_without_crashing(tmp_path):
+    entry = next(e for e in REFERENCES if e.name == "urea")
+    validate_structure("emt", entry, md_steps=50, out_dir=tmp_path / "scorecard")
+    table = merge_scorecard([tmp_path / "scorecard" / "emt__urea.json"],
+                            out_path=tmp_path / "scorecard.md")
+    assert "urea" in table
+    assert "missing_reference" in table
+    assert (tmp_path / "scorecard.md").exists()

@@ -13,6 +13,7 @@ import time
 import numpy as np
 import ase.io
 from ase.calculators.calculator import PropertyNotImplementedError
+from ase.constraints import FixCom
 from ase.md.langevin import Langevin
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
 from ase.md.verlet import VelocityVerlet
@@ -34,46 +35,6 @@ class _GuardStop(Exception):
 
     def __init__(self, trip):
         self.trip = trip
-
-
-def _default_guard_config() -> GuardConfig:
-    """md()'s guard policy when the caller doesn't supply one.
-
-    Every threshold matches guards.py's own dataclass defaults, INCLUDING
-    coordination_factor=1.25 -- that exact multiplier is spec'd and shared
-    with structure.py's hydrogen check ("kept in sync"), so it is never
-    touched here. The one deviation from a bare GuardConfig() is the
-    coordination guard's *severity*: fail -> warn, mirroring the precedent
-    guards.py itself sets for "skew" (also warn-by-default because it is
-    noisy, not because it is unimportant).
-
-    Why: measured on this project's own shared 108-atom bulk-Cu fixture at
-    300 K (Langevin NVT, seed 11, fixcm on or off), at least one metal
-    atom's live coordination differs from its post-relax reference on
-    ~64% of individual MD steps -- pure thermal vibration nudging a
-    *second-shell* neighbour a few hundredths of an Angstrom past the
-    1.25x-covalent-radius cutoff. fcc packs its first two shells close
-    together (second/first = sqrt(2)), leaving only ~0.29 A between the
-    cutoff and the second shell -- thin next to room-temperature
-    vibrational amplitude. The guard's design intent (see
-    docs/superpowers/specs/2026-08-15-crystal-engine-design.md, section 9)
-    is to catch mishandled *metal-ligand* bonding in coordination
-    compounds, where bonded/non-bonded is a large, discrete gap; it was
-    never calibrated against a densely-packed elemental metal's
-    near-degenerate coordination shells. Left at "fail", it aborts
-    essentially every non-trivial bulk-metal NVT/NVE run regardless of
-    whether anything is actually wrong -- indistinguishable in practice
-    from a guard that always fires, which defeats its purpose rather than
-    serving it.
-
-    A trip is still recorded (engine.warnings -> events.log), so a real
-    coordination catastrophe -- a bond count collapsing, not flickering by
-    one -- remains visible. Callers who want strict fail-on-any-change
-    behaviour (the guard's actual target chemistry: a single well-defined
-    metal center in a coordination compound) pass guard_config=
-    GuardConfig() explicitly and get exactly that.
-    """
-    return GuardConfig(modes={"coordination": "warn"})
 
 
 def _scalar_row(step, time_fs, stage, atoms) -> dict:
@@ -169,18 +130,31 @@ class _Logger:
             self.flush()
 
         trip = self.engine.check_scalars(self.step, row)
+        frame_written = False
         if trip is None and self.step % self.sample == 0:
             frame = ua.copy()
             if not self.save_velocities:
                 frame.set_momenta(np.zeros((len(frame), 3)))
             self.traj.write(frame)
+            frame_written = True
             trip = self.engine.check_frame(self.step, ua)
         if trip is not None:
             # Flush buffered scalars and save the offending frame BEFORE
             # raising, so a guard trip still leaves a readable partial
-            # record on disk.
+            # record on disk. If check_frame is what tripped, the frame
+            # written immediately above (with save_velocities already
+            # applied) IS the offending frame -- check_frame only inspects,
+            # it never advances the dynamics, so the state hasn't changed
+            # since that write. Writing again here would duplicate it
+            # (inflating n_frames, making last_atoms() return a stale
+            # duplicate) and, worse, bypass save_velocities entirely since
+            # this second copy was never zeroed.
             self.flush()
-            self.traj.write(self.user_view(self.atoms))
+            if not frame_written:
+                offending = self.user_view(self.atoms).copy()
+                if not self.save_velocities:
+                    offending.set_momenta(np.zeros((len(offending), 3)))
+                self.traj.write(offending)
             raise _GuardStop(trip)
 
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -235,8 +209,33 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         MaxwellBoltzmannDistribution(atoms, temperature_K=T, rng=rng)
         Stationary(atoms)   # mandatory COM zeroing; NO ZeroRotation under PBC
                              # -- rigid rotation is not a free mode under PBC.
+        # FixCom then holds that zero exactly (adjust_momenta zeroes COM
+        # velocity, adjust_positions pins COM position -- checked against
+        # ASE's actual source, not assumed) for the rest of the run.
+        # Needed alongside fixcm=False on the Langevin thermostats below:
+        # Stationary() only zeroes COM once, but Langevin's independent
+        # per-atom random kicks are a real random walk in COM velocity
+        # (measured: ~0.007 native-units COM speed over 5000 steps on the
+        # shared Cu fixture without this constraint -- 36% of the guard
+        # threshold, so it would NOT reliably trip the com_drift guard) and
+        # VelocityVerlet then conserves whatever COM momentum it inherits
+        # EXACTLY, so an uncaught drift compounds into genuine bulk
+        # translation (a "flying ice cube") over a full production run --
+        # exactly the failure Stationary() and the com_drift guard exist to
+        # prevent. ASE's own recommended fix for fixcm=True's deprecation
+        # is fixcm=False together with FixCom, not fixcm=False alone.
+        #
+        # Scoped to init_velocities=True only, deliberately: FixCom's
+        # adjust_momenta actively zeroes whatever COM velocity currently
+        # exists, every step. Applying it unconditionally would silently
+        # erase a caller-supplied nonzero COM velocity (init_velocities=
+        # False) before the com_drift guard -- or anything else -- ever
+        # gets to see it, curing exactly the condition that guard exists to
+        # catch instead of reporting it. A caller who explicitly supplies
+        # velocities is asserting they know what they're doing with them.
+        atoms.set_constraint(FixCom())
 
-    engine = GuardEngine(guard_config or _default_guard_config(), cutoff=spec.cutoff,
+    engine = GuardEngine(guard_config or GuardConfig(), cutoff=spec.cutoff,
                          temperature_K=T, atoms0=atoms)
     deadline = None if max_walltime is None else time.monotonic() + max_walltime
     logger = _Logger(run_dir, engine, atoms, timestep_fs=timestep,
@@ -245,49 +244,64 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
                      user_view=lambda a: a, deadline=deadline)
 
     stopped_reason = None
+    guard_trip = None
     try:
-        if warmup_steps > 0:
-            run_dir.log_event(f"warmup: Langevin NVT {warmup_steps} steps @ {T} K")
-            # fixcm=False: ASE's fixcm=True re-centers every step, which
-            # this ASE version's own FutureWarning says does not strictly
-            # sample the correct NVT distribution and is deprecated. COM
-            # zeroing already happened once, above, via Stationary(); any
-            # drift that develops during integration is the live com_drift
-            # guard's job to catch, not a biased per-step correction's.
-            warm = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
-                            friction=0.01 / FS, rng=rng, fixcm=False)
-            warm.attach(logger.observer(warm), interval=1)
-            warm.run(warmup_steps)
+        try:
+            if warmup_steps > 0:
+                run_dir.log_event(f"warmup: Langevin NVT {warmup_steps} steps @ {T} K")
+                # fixcm=False: ASE's fixcm=True re-centers every step, which
+                # this ASE version's own FutureWarning says does not strictly
+                # sample the correct NVT distribution and is deprecated. COM
+                # zeroing already happened once, above, via Stationary(), and
+                # is now also enforced continuously by the FixCom constraint
+                # set above; any residual drift is the live com_drift guard's
+                # job to catch, not a biased per-step correction's.
+                warm = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
+                                friction=0.01 / FS, rng=rng, fixcm=False)
+                warm.attach(logger.observer(warm), interval=1)
+                warm.run(warmup_steps)
 
-        logger.stage = 1
-        engine.set_volume_reference(atoms.get_volume())
-        run_dir.log_event(f"production: {ensemble} {steps} steps")
+            logger.stage = 1
+            engine.set_volume_reference(atoms.get_volume())
+            run_dir.log_event(f"production: {ensemble} {steps} steps")
 
-        if ensemble == "NVE":
-            dyn = VelocityVerlet(atoms, timestep=timestep * FS)
-        elif ensemble == "NVT":
-            dyn = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
-                           friction=0.01 / FS, rng=rng, fixcm=False)
-        else:
-            dyn = _make_npt(atoms, logger, T=T, P=P, timestep=timestep,
-                            ttime=ttime, ptime=ptime,
-                            bulk_modulus_guess=bulk_modulus_guess)
-        dyn.attach(logger.observer(dyn), interval=1)
-        dyn.run(steps)
-    except _GuardStop as stop:
+            if ensemble == "NVE":
+                dyn = VelocityVerlet(atoms, timestep=timestep * FS)
+            elif ensemble == "NVT":
+                dyn = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
+                               friction=0.01 / FS, rng=rng, fixcm=False)
+            else:
+                dyn = _make_npt(atoms, logger, T=T, P=P, timestep=timestep,
+                                ttime=ttime, ptime=ptime,
+                                bulk_modulus_guess=bulk_modulus_guess)
+            dyn.attach(logger.observer(dyn), interval=1)
+            dyn.run(steps)
+        except _GuardStop as stop:
+            guard_trip = stop.trip
+        except _Stop:
+            stopped_reason = "walltime"
+            run_dir.log_event("stopped: walltime budget reached")
+    finally:
+        # Scalars are buffered (flush_every=1000) and the trajectory file
+        # handle stays open for the whole run, so ANY exit path -- a guard
+        # trip, a walltime stop, or a completely unexpected exception (e.g.
+        # ensemble="NPT" raising NotImplementedError after a full warmup
+        # phase has already run) -- must flush the buffer and close the
+        # trajectory, or up to flush_every rows of already-computed data
+        # are silently destroyed rather than left as the crash-safe partial
+        # record the design spec promises. Anything not a _GuardStop/_Stop
+        # still propagates normally after this finally block runs.
         logger.close()
-        run_dir.log_event(f"GUARD TRIP {stop.trip.guard}: {stop.trip.message}")
-        run_dir.result_json.write_text(json.dumps(
-            {"status": "failed", "guard": stop.trip.guard,
-             "step": stop.trip.step, "message": stop.trip.message}))
-        return RunFailure(guard=stop.trip.guard, step=stop.trip.step,
-                          message=stop.trip.message, atoms=atoms.copy(),
-                          provenance=provenance, run_dir=run_dir)
-    except _Stop:
-        stopped_reason = "walltime"
-        run_dir.log_event("stopped: walltime budget reached")
 
-    logger.close()
+    if guard_trip is not None:
+        run_dir.log_event(f"GUARD TRIP {guard_trip.guard}: {guard_trip.message}")
+        run_dir.result_json.write_text(json.dumps(
+            {"status": "failed", "guard": guard_trip.guard,
+             "step": guard_trip.step, "message": guard_trip.message}))
+        return RunFailure(guard=guard_trip.guard, step=guard_trip.step,
+                          message=guard_trip.message, atoms=atoms.copy(),
+                          provenance=provenance, run_dir=run_dir)
+
     for w in engine.warnings:
         run_dir.log_event(f"WARN {w}")
     run_dir.result_json.write_text(json.dumps(

@@ -7,12 +7,34 @@ from ase.geometry import cellpar_to_cell
 
 def standard_cell(atoms: Atoms) -> Atoms:
     """Rotate to ASE standard orientation (lower-triangular rows: a along x,
-    b in the xy-plane) via exact cellpar reconstruction. Wraps coords into cell."""
+    b in the xy-plane) via exact cellpar reconstruction. Wraps coords into cell.
+
+    This is a pure rotation of the whole system -- cellpar_to_cell preserves
+    lengths and angles exactly, so the new cell is the old cell rotated by
+    some R, and every Cartesian vector attached to an atom must rotate by
+    that same R, not just positions. Velocities are exactly such a vector:
+    skip them and a structure carrying velocities (a warm-restart frame, a
+    chained run) comes out with positions consistent with the new
+    orientation but a velocity field still pointing along the old axes.
+    Recomputed via the same fractional-coordinate re-basing already used for
+    positions -- express the Cartesian velocity in the old cell's
+    fractional basis, then re-expand it in the new cell's fractional basis;
+    for a pure rotation this reproduces exactly the same R the position
+    went through, with no need to construct R explicitly. npt_flip, in this
+    module, follows the same principle (transform momenta/velocities
+    consistently with positions, only if present) for its own simpler
+    axis-permutation transform.
+    """
     out = atoms.copy()
+    old_cell = atoms.cell[:]
     scaled = atoms.get_scaled_positions(wrap=False)
-    out.set_cell(cellpar_to_cell(atoms.cell.cellpar()))
+    new_cell = cellpar_to_cell(atoms.cell.cellpar())
+    out.set_cell(new_cell)
     out.set_scaled_positions(scaled % 1.0)
     out.pbc = True
+    if 'momenta' in atoms.arrays:
+        v_scaled = atoms.get_velocities() @ np.linalg.inv(old_cell)
+        out.set_velocities(v_scaled @ new_cell)
     return out
 
 

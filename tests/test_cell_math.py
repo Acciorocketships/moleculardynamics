@@ -63,3 +63,43 @@ def test_make_supercell_scales_widths():
     s = make_supercell(a, (2, 3, 1))
     assert len(s) == len(a) * 6
     assert np.allclose(perpendicular_widths(s.cell[:]), [7.2, 10.8, 3.6], atol=1e-9)
+
+
+def test_standard_cell_rotates_velocities_consistently_with_positions():
+    """standard_cell's reorientation is a pure rotation R of the whole
+    system (cellpar_to_cell preserves lengths/angles exactly). Velocities
+    are Cartesian vectors attached to atoms just like positions, so they
+    must rotate by that same R -- a structure carrying velocities that
+    isn't already in standard orientation (a warm-restart frame, e.g.)
+    must not come out with positions in the new frame but velocities still
+    expressed in the old one.
+
+    Deliberately non-standard-orientation cell: rows are a permutation of a
+    standard cubic cell (a along y, b along x, c along z), so standard_cell
+    must apply a genuine 90-degree rotation, not a no-op.
+    """
+    cell = [[0.0, 4.0, 0.0], [4.0, 0.0, 0.0], [0.0, 0.0, 4.0]]
+    atoms = Atoms("Cu2", positions=[[0.0, 2.0, 0.0], [1.0, 1.0, 1.0]],
+                  cell=cell, pbc=True)
+    v = np.array([[1.0, 0.0, 0.0], [0.0, 0.7, -0.3]])
+    atoms.set_velocities(v)
+
+    out = standard_cell(atoms)
+
+    # Recover the rotation R purely from how the CELL was reoriented, then
+    # check positions and velocities both transform by that same R -- the
+    # discriminating check is that velocities use the SAME R positions do,
+    # not some independent (or absent) transform.
+    old_cell = np.array(atoms.cell[:])
+    new_cell = np.array(out.cell[:])
+    R = new_cell.T @ np.linalg.inv(old_cell.T)
+    assert np.allclose(R @ R.T, np.eye(3), atol=1e-10)  # sanity: R is a rotation
+
+    expected_positions = (R @ atoms.positions.T).T
+    expected_velocities = (R @ atoms.get_velocities().T).T
+    assert np.allclose(out.positions, expected_positions, atol=1e-10)
+    assert np.allclose(out.get_velocities(), expected_velocities, atol=1e-10)
+    # Concrete, human-checkable instance of the same fact (matches the
+    # reviewer's reproduction: (0,2,0) -> (2,0,0) under this exact cell).
+    assert np.allclose(out.positions[0], [2.0, 0.0, 0.0], atol=1e-10)
+    assert np.allclose(out.get_velocities()[0], [0.0, 1.0, 0.0], atol=1e-10)

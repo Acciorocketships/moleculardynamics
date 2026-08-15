@@ -1,14 +1,27 @@
+from pathlib import Path
 import numpy as np
 import pytest
+import ase.io
 from ase import Atoms
 from xtal.dynamics import md
 from xtal.guards import GuardConfig
 from xtal.relax import relax
 
+# Calibration issue (review round 1, deferred as its own follow-up task,
+# NOT fixed here and guards.py is untouched): the default coordination
+# guard (1.25x covalent-radius cutoff, "fail") trips on ~64% of individual
+# thermal-MD steps for bulk fcc Cu at 300 K -- ordinary vibration nudges a
+# *second-shell* neighbour a few hundredths of an Angstrom past the cutoff.
+# The guard's real target (metal-ligand bonding in coordination compounds)
+# is unaffected; this override only silences the false positive on this
+# project's own bulk-metal test fixture, locally and explicitly, and
+# changes nothing for real callers of md().
+_BULK_CU_GUARD = GuardConfig(modes={"coordination": "off"})
+
 
 def short_md(atoms, **kw):
     defaults = dict(ensemble="NVT", T=300.0, steps=300, warmup_steps=100,
-                    sample_interval=50, seed=11)
+                    sample_interval=50, seed=11, guard_config=_BULK_CU_GUARD)
     defaults.update(kw)
     return md(atoms, "emt", **defaults)
 
@@ -55,7 +68,8 @@ def test_com_guard_trips_on_bulk_drift(cu):
 
 def test_walltime_stops_gracefully(cu):
     t = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=100_000,
-           warmup_steps=0, sample_interval=100, seed=5, max_walltime=1.0)
+           warmup_steps=0, sample_interval=100, seed=5, max_walltime=1.0,
+           guard_config=_BULK_CU_GUARD)
     assert t.ok
     assert t.summary["stopped_reason"] == "walltime"
     assert len(t.scalars) < 100_000
@@ -94,3 +108,53 @@ def test_positions_never_wrapped(cu):
     assert out.ok
     last = out.last_atoms()
     assert last.positions[0, 0] - 1.0 > 20.0
+
+
+def test_scalars_survive_unexpected_exception(cu):
+    """I1: logger.close() (flush buffered scalars + close the trajectory
+    file) must run on ANY exit path, not just the two exception types md()
+    explicitly handles (_GuardStop, _Stop). Reproduced with the module's
+    own defaults: ensemble="NPT" is unimplemented and _make_npt raises
+    NotImplementedError only *after* a full warmup phase has already run
+    and computed real, valid physics. flush_every=1000 means none of these
+    50 rows auto-flush mid-run, so without a try/finally around the run
+    they are held only in the in-memory buffer when the exception
+    propagates -- scalars.csv is left holding just its header line, and 50
+    steps of already-computed data are gone, contradicting the crash-safe
+    partial record the module promises.
+    """
+    with pytest.raises(NotImplementedError):
+        md(cu, "emt", warmup_steps=50, sample_interval=1000,
+           guard_config=_BULK_CU_GUARD, name="i1test")
+    run_dirs = sorted(Path("runs").glob("i1test-*"))
+    assert run_dirs, "run directory should have been created"
+    lines = (run_dirs[-1] / "scalars.csv").read_text().splitlines()
+    assert len(lines) - 1 == 50   # header + all 50 buffered warmup rows
+
+
+def test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities(cu):
+    """I2: when check_frame is what trips (as opposed to check_scalars),
+    _Logger.__call__ must not write the offending frame a SECOND time --
+    the sample-cadence write immediately above it in the same call already
+    captured the identical state, since check_frame only inspects and never
+    advances the dynamics. A duplicate write both inflates n_frames /
+    corrupts last_atoms() and bypasses save_velocities, since that first,
+    correct write is the only one that goes through the zeroing path.
+
+    Forced deterministically (not dependent on thermal-noise luck):
+    min_width_margin=2.0 makes the guard's own required width
+    2*5.0 + 2.0 = 12 A, which exceeds cu's ~10.8 A cell (ensure_min_image's
+    fixed 0.5 A margin at md() entry still passes, since that check is
+    separate from the guard's configurable margin) -- so min_image trips on
+    the very first sampled frame, every run, regardless of dynamics.
+    """
+    cfg = GuardConfig(min_width_margin=2.0)
+    r = relax(cu, "emt")
+    out = md(r, "emt", ensemble="NVE", T=300.0, steps=10, warmup_steps=0,
+             sample_interval=5, seed=1, guard_config=cfg,
+             save_velocities=False, name="i2test")
+    assert not out.ok and out.guard == "min_image"
+    with ase.io.Trajectory(out.run_dir.frames_traj) as traj:
+        frames = list(traj)
+    assert len(frames) == 1                            # not duplicated
+    assert np.allclose(frames[0].get_momenta(), 0.0)    # save_velocities honored

@@ -149,3 +149,68 @@ def test_rundir_collision_handling(cu, tmp_path):
     assert rd1.path.is_dir()
     assert rd2.path.is_dir()
     assert rd3.path.is_dir()
+
+
+def test_params_coercion_nested_dict_tuple_keys(cu):
+    """Test that nested dicts with tuple keys are properly coerced and json.dumps-able."""
+    params = {
+        "pair_cutoffs": {(1, 2): 3.5, (1, 3): 4.0},
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+    d = p.to_dict()
+
+    # Tuple keys should become strings
+    assert "(1, 2)" in d["params"]["pair_cutoffs"] or (1, 2) not in d["params"]["pair_cutoffs"]
+    # Should be json.dumps-able
+    import json
+    json.dumps(d)  # Should not raise
+
+
+def test_params_coercion_nested_dict_numpy_int_keys(cu):
+    """Test that nested dicts with numpy int keys become real ints, not strings."""
+    params = {
+        "masses": {np.int64(29): 63.5, np.int64(8): 16.0},
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+    d = p.to_dict()
+
+    # Keys should be real ints, not strings
+    assert 29 in d["params"]["masses"]
+    assert 8 in d["params"]["masses"]
+    assert isinstance(list(d["params"]["masses"].keys())[0], int)
+    assert d["params"]["masses"][29] == 63.5
+    assert d["params"]["masses"][8] == 16.0
+
+
+def test_params_coercion_numpy_bool(cu):
+    """Test that np.bool_ is properly coerced to JSON boolean, not string."""
+    params = {
+        "use_xc": np.bool_(True),
+        "periodic": np.bool_(False),
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+    d = p.to_dict()
+
+    assert d["params"]["use_xc"] is True
+    assert d["params"]["periodic"] is False
+    assert isinstance(d["params"]["use_xc"], bool)
+    assert isinstance(d["params"]["periodic"], bool)
+
+
+def test_provenance_write_with_tuple_keys(cu, tmp_path):
+    """Test that Provenance.write() succeeds with tuple-keyed params (regression check)."""
+    params = {
+        "pair_cutoffs": {(1, 2): 3.5, (1, 3): 4.0},
+    }
+    p = Provenance.collect(cu, model="emt", params=params, seed=0, device="cpu", dtype="float64")
+
+    # This should not raise a TypeError about tuple keys
+    prov_file = tmp_path / "provenance.json"
+    p.write(prov_file)
+    assert prov_file.exists()
+
+    # Verify the file is valid JSON and readable
+    import json
+    with open(prov_file) as f:
+        loaded = json.load(f)
+    assert "pair_cutoffs" in loaded["params"]

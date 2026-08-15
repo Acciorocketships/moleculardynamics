@@ -32,12 +32,25 @@ def _structure_hash(atoms: Atoms) -> str:
 def _coerce_params(params: dict) -> dict:
     """Recursively coerce params to JSON-serializable types.
 
-    Converts numpy scalars via .item(), arrays/tuples/lists to JSON lists,
-    dicts recursively, passes JSON-native scalars, falls back to str(v).
+    Returns a dict that is always json.dumps-able. Converts numpy scalars
+    via .item(), arrays/tuples/lists to JSON lists, dicts recursively with
+    keys also coerced, passes JSON-native scalars, falls back to str(v).
     """
+    def coerce_key(k):
+        """Coerce a dict key to JSON-serializable form."""
+        if isinstance(k, (str, int, float, bool, type(None))):
+            return k
+        if isinstance(k, (np.integer, np.floating)):
+            return k.item()
+        if isinstance(k, np.bool_):
+            return k.item()
+        return str(k)
+
     def coerce_value(v):
         if isinstance(v, (int, float, str, bool, type(None))):
             return v
+        if isinstance(v, np.bool_):
+            return v.item()
         if isinstance(v, (np.integer, np.floating)):
             return v.item()
         if isinstance(v, np.ndarray):
@@ -45,10 +58,10 @@ def _coerce_params(params: dict) -> dict:
         if isinstance(v, (tuple, list)):
             return [coerce_value(x) for x in v]
         if isinstance(v, dict):
-            return {k: coerce_value(val) for k, val in v.items()}
+            return {coerce_key(k): coerce_value(val) for k, val in v.items()}
         return str(v)
 
-    return {k: coerce_value(v) for k, v in params.items()}
+    return {coerce_key(k): coerce_value(v) for k, v in params.items()}
 
 
 def _git_commit() -> str:

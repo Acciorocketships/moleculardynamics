@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xtal"
+version = "0.1.0"
+description = "Crystal MD engine on ASE + universal MLIPs"
+requires-python = ">=3.11"
+dependencies = ["ase>=3.24", "numpy", "spglib", "pymatgen"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+mace = ["mace-torch"]
+chgnet = ["chgnet"]
+orb = ["orb-models"]
+mattersim = ["mattersim"]
+d3 = ["torch-dftd"]
+
+[project.scripts]
+xtal = "xtal.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["xtal*"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not slow'"
+markers = ["slow: tier-3 validation with real MLIPs; never CI"]

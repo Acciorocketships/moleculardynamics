@@ -21,6 +21,7 @@ class ModelSpec:
     dispersion: str        # "none" | "built-in"
     requires: str          # importable module that must exist
     make: Callable         # make(device: str, dtype: str) -> ase Calculator
+    distribution: str = ""  # PyPI distribution name; defaults to requires if empty
 
 
 def _make_emt(device: str, dtype: str):
@@ -57,11 +58,11 @@ def register(spec: ModelSpec) -> None:
 
 
 for _spec in (
-    ModelSpec("emt", 5.0, "none", "ase", _make_emt),
-    ModelSpec("mace-mp", 6.0, "none", "mace", _make_mace_mp),
-    ModelSpec("chgnet", 6.0, "none", "chgnet", _make_chgnet),
-    ModelSpec("orb-v3", 6.0, "none", "orb_models", _make_orb),
-    ModelSpec("mattersim", 5.0, "none", "mattersim", _make_mattersim),
+    ModelSpec("emt", 5.0, "none", "ase", _make_emt, distribution="ase"),
+    ModelSpec("mace-mp", 6.0, "none", "mace", _make_mace_mp, distribution="mace-torch"),
+    ModelSpec("chgnet", 6.0, "none", "chgnet", _make_chgnet, distribution="chgnet"),
+    ModelSpec("orb-v3", 6.0, "none", "orb_models", _make_orb, distribution="orb-models"),
+    ModelSpec("mattersim", 5.0, "none", "mattersim", _make_mattersim, distribution="mattersim"),
 ):
     register(_spec)
 
@@ -80,8 +81,9 @@ def available_models() -> list[str]:
 
 def model_version(name: str) -> str:
     spec = get_spec(name)
+    dist_name = spec.distribution if spec.distribution else spec.requires
     try:
-        return importlib.metadata.version(spec.requires.replace("_", "-"))
+        return importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
         return "unknown"
 
@@ -89,12 +91,12 @@ def model_version(name: str) -> str:
 def get_calculator(name: str, *, device: str = "cpu", dtype: str = "float64",
                    d3: bool = False):
     spec = get_spec(name)
+    if d3 and spec.dispersion == "built-in":
+        raise DispersionError(
+            f"{name} was trained with dispersion included; adding D3 would "
+            "double-count vdW. Use d3=False.")
     calc = spec.make(device=device, dtype=dtype)
     if d3:
-        if spec.dispersion == "built-in":
-            raise DispersionError(
-                f"{name} was trained with dispersion included; adding D3 would "
-                "double-count vdW. Use d3=False.")
         from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
         from ase.calculators.mixing import SumCalculator
         calc = SumCalculator([calc, TorchDFTD3Calculator(device=device, damping="bj")])

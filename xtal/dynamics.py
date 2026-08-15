@@ -45,13 +45,27 @@ def _scalar_row(step, time_fs, stage, atoms) -> dict:
     out of sync with it. Pressure MUST go through units.pressure_from_stress
     for the same reason: duplicating "-mean(stress[:3])/GPa" inline here
     would be a second, independently-maintained copy of that formula.
+
+    get_stress(include_ideal_gas=True), NOT the bare configurational stress:
+    the calculator alone only reports the virial (potential) contribution.
+    "Pressure" as any barostat (and any user checking whether NPT held their
+    target) means the FULL instantaneous pressure, virial plus the kinetic
+    (ideal-gas) term -- exactly what ase.md.melchionna.MelchionnaNPT itself
+    balances against externalstress via its own
+    stresscalculator() = atoms.get_stress(include_ideal_gas=True). Logging
+    the configurational-only stress under-reports pressure by a systematic
+    margin at any nonzero temperature (measured ~7% low at a 5 GPa target)
+    -- silently answering "did NPT hold my target pressure?" with the wrong
+    number. This affects every ensemble's logged press_GPa, not just NPT's:
+    NVE/NVT have no target pressure to hold, but the same physical
+    definition of pressure applies to their logged column too.
     """
     epot = float(atoms.get_potential_energy())
     ekin = float(atoms.get_kinetic_energy())
     temp = ekin / (1.5 * KB * len(atoms))
     a, b, c, al, be, ga = atoms.cell.cellpar()
     try:
-        press = pressure_from_stress(atoms.get_stress())
+        press = pressure_from_stress(atoms.get_stress(include_ideal_gas=True))
     except PropertyNotImplementedError:
         press = float("nan")
     # COM speed MUST be |sum of momenta| / total mass, computed with no unit
@@ -257,6 +271,18 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         # catch instead of reporting it. A caller who explicitly supplies
         # velocities is asserting they know what they're doing with them.
         #
+        # This scoping story is complete for NVE/NVT, but NOT for NPT:
+        # ase.md.melchionna.MelchionnaNPT.__init__ calls its own
+        # zero_center_of_mass_momentum() unconditionally, at integrator
+        # construction time, regardless of FixCom or init_velocities. So
+        # under ensemble="NPT" any initial COM velocity -- caller-supplied
+        # or not -- is silently zeroed by ASE itself before the first
+        # production step ever runs, and com_drift can never fire there
+        # (pinned by tests/test_npt.py's test_npt_com_drift_guard_is_inert).
+        # That is ASE's own COM handling for this specific integrator, not
+        # something xtal works around or should: FixCom's scoping logic
+        # above genuinely doesn't apply to NPT, it's just moot for it.
+        #
         # set_constraint() REPLACES the whole constraint list (confirmed
         # against ASE source), not appends -- passing bare FixCom() here
         # would silently discard any other constraint already on this
@@ -301,10 +327,9 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
                 dyn = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
                                friction=0.01 / FS, rng=rng, fixcm=False)
             else:
-                dyn = _make_npt(atoms, logger, model=model, T=T, P=P,
-                                timestep=timestep, ttime=ttime, ptime=ptime,
-                                bulk_modulus_guess=bulk_modulus_guess,
-                                device=device, dtype=dtype, d3=d3)
+                dyn = _make_npt(atoms, logger, T=T, P=P, timestep=timestep,
+                                ttime=ttime, ptime=ptime,
+                                bulk_modulus_guess=bulk_modulus_guess)
             dyn.attach(logger.observer(dyn), interval=1)
             dyn.run(steps)
         except _GuardStop as stop:
@@ -330,8 +355,21 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         run_dir.result_json.write_text(json.dumps(
             {"status": "failed", "guard": guard_trip.guard,
              "step": guard_trip.step, "message": guard_trip.message}))
+        # logger.user_view(logger.atoms), NOT bare `atoms`: for NVE/NVT these
+        # are the same object (user_view is identity, logger.atoms IS atoms),
+        # but under NPT `atoms` stops propagating the moment _make_npt
+        # returns -- logger.atoms is repointed at the flipped copy that
+        # actually runs, and only logger.user_view converts its CURRENT
+        # state back to the user's orientation. Returning bare `atoms` here
+        # would silently hand back the pre-production (pristine, post-warmup)
+        # state under NPT while claiming it's the structure that tripped the
+        # guard -- e.g. a volume_drift trip reporting a returned structure
+        # whose volume exactly equals the reference it supposedly drifted
+        # from, actively misleading anyone inspecting RunFailure.atoms to
+        # see what went wrong.
         return RunFailure(guard=guard_trip.guard, step=guard_trip.step,
-                          message=guard_trip.message, atoms=without_fixcom(atoms),
+                          message=guard_trip.message,
+                          atoms=without_fixcom(logger.user_view(logger.atoms)),
                           provenance=provenance, run_dir=run_dir)
 
     for w in engine.warnings:
@@ -342,8 +380,7 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     return Trajectory(run_dir)
 
 
-def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
-              bulk_modulus_guess, device, dtype, d3):
+def _make_npt(atoms, logger, *, T, P, timestep, ttime, ptime, bulk_modulus_guess):
     """Build the flexible-cell NPT integrator and repoint `logger` at it.
 
     ase.md.npt.NPT (Melchionna's combined Nose-Hoover/Parrinello-Rahman
@@ -358,10 +395,16 @@ def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
     stored frame is converted back to the user's orientation before it is
     written (see _npt_user_view below).
 
-    The flipped copy needs its OWN calculator, not a shared reference to
-    `atoms.calc`: `atoms` stays untouched by this function (nothing here
-    mutates it) and `flipped` is what actually propagates, so it needs its
-    own live calculator to drive get_forces()/get_stress() during dyn.run().
+    `flipped` takes over `atoms`'s already-live calculator rather than
+    getting a second one of its own: `atoms` is never evaluated again once
+    this function returns (only `flipped` propagates through dyn.run()), so
+    a second get_calculator(...) call here would just double model
+    residency -- and, for GPU-resident MACE-class models, GPU memory -- for
+    the whole production run with nothing ever using the first copy. A
+    calculator instance holds no orientation-specific state (it computes
+    energy/forces/stress from whatever Atoms it's asked about, validating
+    that Atoms' current state itself), so handing the same instance over is
+    correct, not just economical.
     """
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.md.npt import NPT as _ASE_NPT
@@ -369,7 +412,7 @@ def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
     from .units import to_ase_pressure
 
     flipped = npt_flip(atoms)
-    flipped.calc = get_calculator(model, device=device, dtype=dtype, d3=d3)
+    flipped.calc, atoms.calc = atoms.calc, None
 
     def _npt_user_view(a):
         """logger.user_view for NPT: flip the running (flipped) atoms back
@@ -391,6 +434,15 @@ def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
         max|F|) happens to be invariant under any axis permutation anyway,
         but permuting properly here keeps this a general, correct
         contract rather than one that only works by accident.
+
+        Stored stress is the bare configurational value (a.get_stress(),
+        default include_ideal_gas=False), deliberately NOT the ideal-gas-
+        inclusive one: _scalar_row calls ua.get_stress(include_ideal_gas=
+        True) on the returned `ua`, and Atoms.get_stress adds the kinetic
+        (ideal-gas) term itself, computed fresh from whatever momenta `ua`
+        carries (which npt_flip already flipped consistently with
+        positions). Storing the ideal-gas-inclusive value here too would
+        double-count that kinetic contribution.
         """
         epot = float(a.get_potential_energy())
         forces = a.get_forces()
@@ -405,6 +457,15 @@ def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
 
     logger.atoms = flipped
     logger.user_view = _npt_user_view
+    # MelchionnaNPT.__init__ (below the deprecated ase.md.npt.NPT alias)
+    # calls its own zero_center_of_mass_momentum() unconditionally here, at
+    # construction time -- regardless of FixCom or init_velocities. Any
+    # initial COM velocity on `flipped` is silently zeroed by ASE itself
+    # before the first production step runs, which means the com_drift
+    # guard can never fire under NPT (pinned by
+    # tests/test_npt.py::test_npt_com_drift_guard_is_inert): COM control
+    # under this integrator is ASE's, not this module's, and that is not
+    # something to work around here.
     return _ASE_NPT(flipped, timestep=timestep * FS, temperature_K=T,
                     externalstress=to_ase_pressure(P), ttime=ttime * FS,
                     pfactor=(ptime * FS) ** 2 * to_ase_pressure(bulk_modulus_guess))

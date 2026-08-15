@@ -12,6 +12,15 @@ its existing `md_kwargs` dict (forwarded verbatim to dynamics.md(), which
 already accepts a `guard_config` keyword) -- there is no separate top-level
 parameter for it. See tests/test_harness.py for the coordination-guard
 workaround this project's bulk-Cu fixtures need, applied the same way here.
+
+Because most machines only ever have a subset of those ML potential
+packages installed, validate_structure() catches the ImportError from an
+uninstalled model's get_calculator() call (raised deep inside relax()) and
+records it as an "unavailable" row instead of letting it propagate. That is
+what keeps run_validation()'s batch over a --models list going past
+whichever uninstalled model happens to sort first, instead of dying on it
+and silently never running anything after it -- the normal case on a
+partially-provisioned machine, not an edge case.
 """
 from __future__ import annotations
 import json
@@ -41,7 +50,29 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
               "relax_converged": None, "relax_cell_err_pct": None,
               "md_status": None, "md_cell_err_pct": None}
 
-    r = relax(atoms, model)
+    try:
+        r = relax(atoms, model)
+    except ImportError as exc:
+        # The requested model's package (mace-torch, chgnet, orb-models,
+        # mattersim, ...) isn't importable in THIS environment -- these
+        # packages pin conflicting torch versions and are routinely
+        # installed in separate environments (see module docstring), so
+        # "not installed here" is an expected, ordinary outcome, not a
+        # crash. get_spec/model_version above are pure registry lookups
+        # that never import the model's package, so the import failure can
+        # only originate here, inside relax() -> get_calculator() ->
+        # spec.make(). Recording it as an "unavailable" row and returning
+        # (rather than letting the exception propagate) is what lets
+        # run_validation()'s list comprehension keep going through the
+        # rest of a --models list instead of dying on whichever uninstalled
+        # model happens to sort first -- exactly the batch this per-(model,
+        # structure) JSON layout exists to support merging back together
+        # later via merge_scorecard(), once each model's own environment
+        # has produced its own JSONs.
+        report.update(md_status="unavailable", guard=str(exc))
+        (out_dir / f"{model}__{entry.name}.json").write_text(json.dumps(report, indent=2))
+        return report
+
     if not r.ok:
         report.update(md_status="failed", guard=r.guard)
     else:
@@ -63,6 +94,12 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
 
 def run_validation(models: list[str], tag: str = "smoke",
                    out_dir="scorecard", md_steps: int = 20_000) -> list[dict]:
+    """Run every (model, structure) pair for `tag`, one JSON each.
+
+    An uninstalled model does not abort the batch -- validate_structure()
+    catches that per pair and records an "unavailable" row instead, so
+    every other (model, structure) pair still gets a chance to run.
+    """
     return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir)
             for m in models for e in get_references(tag)]
 

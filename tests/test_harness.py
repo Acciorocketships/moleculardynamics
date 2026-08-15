@@ -2,7 +2,7 @@ import json
 import pytest
 from xtal.guards import GuardConfig
 from xtal.validation.references import REFERENCES, get_references, load_reference
-from xtal.validation.harness import validate_structure, merge_scorecard
+from xtal.validation.harness import validate_structure, merge_scorecard, run_validation
 
 # Coordination guard miscalibration on close-packed metals (tracked
 # separately; xtal/guards.py is untouched, no default changed): same
@@ -71,4 +71,64 @@ def test_merge_scorecard(tmp_path):
         paths.append(p)
     table = merge_scorecard(paths, out_path=tmp_path / "scorecard.md")
     assert "emt" in table and "volume_drift" in table
+    assert (tmp_path / "scorecard.md").exists()
+
+
+# -- known defect: an uninstalled model used to abort the whole batch -------
+#
+# chgnet is a real entry in models.MODELS (so get_spec/model_version work
+# fine on it -- they're pure registry lookups) but the chgnet package itself
+# is not installed in this environment, only ase/numpy/spglib/pymatgen are.
+# That means get_calculator("chgnet") -- reached from inside relax(), deep
+# inside validate_structure() -- is the thing that actually raises
+# ModuleNotFoundError, not the reference lookup or the registry lookup.
+# Confirmed unavailable, not just "assumed": tests/conftest.py and this
+# module never import chgnet either, so nothing else could be masking it.
+def test_chgnet_is_not_installed_in_this_environment():
+    import importlib.util
+    assert importlib.util.find_spec("chgnet") is None
+
+
+def test_validate_structure_records_unavailable_model_without_raising(tmp_path):
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure("chgnet", entry, md_steps=50,
+                                out_dir=tmp_path / "scorecard")
+    assert report["model"] == "chgnet"
+    assert report["md_status"] == "unavailable"
+    assert report["relax_converged"] is None
+    assert report["relax_cell_err_pct"] is None
+    assert report["md_cell_err_pct"] is None
+    p = tmp_path / "scorecard" / "chgnet__cu_test.json"
+    assert p.exists()
+    assert json.loads(p.read_text())["md_status"] == "unavailable"
+
+
+def test_run_validation_does_not_abort_on_leading_unavailable_model(tmp_path):
+    """The exact defect: run_validation(["emt", "chgnet"]) used to raise
+    ModuleNotFoundError and never even return, so nothing later in the
+    --models list ran. Reproduced here with the uninstalled model listed
+    FIRST (worst case: the old code died before touching the second entry
+    at all) -- the fix must still reach and run emt afterward."""
+    reports = run_validation(["chgnet", "emt"], tag="test",
+                             out_dir=tmp_path / "scorecard", md_steps=50)
+    assert len(reports) == 2
+    by_model = {r["model"]: r for r in reports}
+    assert by_model["chgnet"]["md_status"] == "unavailable"
+    # emt actually ran (relax + md attempted), not skipped like chgnet --
+    # whether it completed cleanly or a guard tripped along the way is
+    # irrelevant to this defect; either outcome proves the batch continued.
+    assert by_model["emt"]["md_status"] in ("completed", "failed")
+    out_dir = tmp_path / "scorecard"
+    assert (out_dir / "chgnet__cu_test.json").exists()
+    assert (out_dir / "emt__cu_test.json").exists()
+
+
+def test_merge_scorecard_renders_unavailable_row_without_crashing(tmp_path):
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure("chgnet", entry, md_steps=50,
+                                out_dir=tmp_path / "scorecard")
+    table = merge_scorecard([tmp_path / "scorecard" / "chgnet__cu_test.json"],
+                            out_path=tmp_path / "scorecard.md")
+    assert "chgnet" in table
+    assert "unavailable" in table
     assert (tmp_path / "scorecard.md").exists()

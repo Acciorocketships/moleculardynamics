@@ -186,8 +186,13 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     (returns RunFailure); a wall-time budget can also stop it early (still
     returns a Trajectory, with summary()["stopped_reason"] == "walltime").
 
-    ensemble="NPT" is not implemented here -- it raises NotImplementedError;
-    a later task replaces _make_npt.
+    ensemble="NPT" runs flexible-cell NPT (ase.md.npt.NPT, i.e. combined
+    Nose-Hoover thermostat + Parrinello-Rahman barostat): both the size AND
+    shape of the cell respond to the target pressure. Internally this runs
+    on an upper-triangular flipped copy of `atoms` (see structure.npt_flip
+    and _make_npt below); every scalar row and every stored frame is
+    converted back to the user's orientation before it is written, so a, b,
+    c keep their crystallographic identity throughout.
     """
     if ensemble not in ("NVE", "NVT", "NPT"):
         raise ValueError(f"unknown ensemble {ensemble!r}")
@@ -296,9 +301,10 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
                 dyn = Langevin(atoms, timestep=timestep * FS, temperature_K=T,
                                friction=0.01 / FS, rng=rng, fixcm=False)
             else:
-                dyn = _make_npt(atoms, logger, T=T, P=P, timestep=timestep,
-                                ttime=ttime, ptime=ptime,
-                                bulk_modulus_guess=bulk_modulus_guess)
+                dyn = _make_npt(atoms, logger, model=model, T=T, P=P,
+                                timestep=timestep, ttime=ttime, ptime=ptime,
+                                bulk_modulus_guess=bulk_modulus_guess,
+                                device=device, dtype=dtype, d3=d3)
             dyn.attach(logger.observer(dyn), interval=1)
             dyn.run(steps)
         except _GuardStop as stop:
@@ -310,12 +316,13 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         # Scalars are buffered (flush_every=1000) and the trajectory file
         # handle stays open for the whole run, so ANY exit path -- a guard
         # trip, a walltime stop, or a completely unexpected exception (e.g.
-        # ensemble="NPT" raising NotImplementedError after a full warmup
-        # phase has already run) -- must flush the buffer and close the
-        # trajectory, or up to flush_every rows of already-computed data
-        # are silently destroyed rather than left as the crash-safe partial
-        # record the design spec promises. Anything not a _GuardStop/_Stop
-        # still propagates normally after this finally block runs.
+        # an unimplemented ensemble raising after a full warmup phase has
+        # already run, as ensemble="NPT" itself used to before this task)
+        # -- must flush the buffer and close the trajectory, or up to
+        # flush_every rows of already-computed data are silently destroyed
+        # rather than left as the crash-safe partial record the design spec
+        # promises. Anything not a _GuardStop/_Stop still propagates
+        # normally after this finally block runs.
         logger.close()
 
     if guard_trip is not None:
@@ -335,5 +342,69 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     return Trajectory(run_dir)
 
 
-def _make_npt(atoms, logger, *, T, P, timestep, ttime, ptime, bulk_modulus_guess):
-    raise NotImplementedError("NPT lands in the next task")
+def _make_npt(atoms, logger, *, model, T, P, timestep, ttime, ptime,
+              bulk_modulus_guess, device, dtype, d3):
+    """Build the flexible-cell NPT integrator and repoint `logger` at it.
+
+    ase.md.npt.NPT (Melchionna's combined Nose-Hoover/Parrinello-Rahman
+    dynamics) requires an upper-triangular cell (raises NotImplementedError
+    at initialize() otherwise); rotating the user's structure to satisfy
+    that would introduce floating-point error and scramble which axis is
+    "a". Instead the integrator runs on structure.npt_flip(atoms) -- a
+    bit-exact involution (axis relabel (a,b,c)->(c,b,a), coordinate
+    relabel (x,y,z)->(z,y,x), pure index reversal, no arithmetic) -- and
+    `logger` is repointed at that flipped copy with user_view set to
+    npt_flip-derived conversion, so every logged scalar row and every
+    stored frame is converted back to the user's orientation before it is
+    written (see _npt_user_view below).
+
+    The flipped copy needs its OWN calculator, not a shared reference to
+    `atoms.calc`: `atoms` stays untouched by this function (nothing here
+    mutates it) and `flipped` is what actually propagates, so it needs its
+    own live calculator to drive get_forces()/get_stress() during dyn.run().
+    """
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.md.npt import NPT as _ASE_NPT
+    from .structure import npt_flip
+    from .units import to_ase_pressure
+
+    flipped = npt_flip(atoms)
+    flipped.calc = get_calculator(model, device=device, dtype=dtype, d3=d3)
+
+    def _npt_user_view(a):
+        """logger.user_view for NPT: flip the running (flipped) atoms back
+        to the user's crystallographic orientation, and reattach the
+        calculator results that flip loses.
+
+        Empirically confirmed: ase.Atoms.copy() (which npt_flip uses
+        internally) builds a bare new Atoms and never carries over .calc
+        -- so without this, ua.get_potential_energy() in _scalar_row, and
+        the force-max guard in GuardEngine.check_frame (which reads
+        atoms.calc.results["forces"]), both raise "Atoms object has no
+        calculator" on the very first logged production step. Forces are
+        Cartesian vectors, so they flip exactly like positions/velocities
+        (component reversal x<->z); the stress Voigt 6-vector
+        [xx,yy,zz,yz,xz,xy] needs the matching index permutation for that
+        axis swap: [zz,yy,xx,xy,xz,yz] (indices [2,1,0,5,4,3] -- verified
+        against the full 3x3 tensor transform, not just asserted). Every
+        quantity actually consumed downstream (epot, trace-based pressure,
+        max|F|) happens to be invariant under any axis permutation anyway,
+        but permuting properly here keeps this a general, correct
+        contract rather than one that only works by accident.
+        """
+        epot = float(a.get_potential_energy())
+        forces = a.get_forces()
+        kwargs = {"energy": epot, "forces": forces[:, ::-1]}
+        try:
+            kwargs["stress"] = a.get_stress()[[2, 1, 0, 5, 4, 3]]
+        except PropertyNotImplementedError:
+            pass
+        ua = npt_flip(a)
+        ua.calc = SinglePointCalculator(ua, **kwargs)
+        return ua
+
+    logger.atoms = flipped
+    logger.user_view = _npt_user_view
+    return _ASE_NPT(flipped, timestep=timestep * FS, temperature_K=T,
+                    externalstress=to_ase_pressure(P), ttime=ttime * FS,
+                    pfactor=(ptime * FS) ** 2 * to_ase_pressure(bulk_modulus_guess))

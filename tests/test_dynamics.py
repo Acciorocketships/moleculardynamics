@@ -114,18 +114,35 @@ def test_positions_never_wrapped(cu):
 def test_scalars_survive_unexpected_exception(cu):
     """I1: logger.close() (flush buffered scalars + close the trajectory
     file) must run on ANY exit path, not just the two exception types md()
-    explicitly handles (_GuardStop, _Stop). Reproduced with the module's
-    own defaults: ensemble="NPT" is unimplemented and _make_npt raises
-    NotImplementedError only *after* a full warmup phase has already run
-    and computed real, valid physics. flush_every=1000 means none of these
-    50 rows auto-flush mid-run, so without a try/finally around the run
-    they are held only in the in-memory buffer when the exception
-    propagates -- scalars.csv is left holding just its header line, and 50
-    steps of already-computed data are gone, contradicting the crash-safe
-    partial record the module promises.
+    explicitly handles (_GuardStop, _Stop).
+
+    Originally reproduced with the module's own defaults: ensemble="NPT"
+    was unimplemented and _make_npt raised NotImplementedError. Task 11
+    implemented NPT for real, so that route no longer raises anything --
+    md(cu, "emt") now runs a genuine (and, with default steps=50_000,
+    slow) production simulation instead of failing fast. Reproduced
+    instead with a deliberately invalid argument that still raises only
+    *after* a full warmup phase has already run and computed real, valid
+    physics: bulk_modulus_guess=None is untouched by md() itself and only
+    reached inside _make_npt's pfactor = (ptime*FS)**2 *
+    to_ase_pressure(bulk_modulus_guess), which _make_npt is called to
+    build strictly after warmup completes (see md()'s production-setup
+    block) -- so it raises TypeError (None * float) at exactly the same
+    point in the control flow the original NotImplementedError did,
+    without depending on any ensemble being unimplemented. steps=1 is
+    passed explicitly and never actually reached (the TypeError fires
+    before dyn.run() is ever called), but keeps this test's intent
+    self-documenting rather than silently relying on a 50_000-step
+    default. flush_every=1000 means none of the 50 warmup rows auto-flush
+    mid-run, so without a try/finally around the run they would be held
+    only in the in-memory buffer when the exception propagates --
+    scalars.csv would be left holding just its header line, and 50 steps
+    of already-computed data gone, contradicting the crash-safe partial
+    record the module promises.
     """
-    with pytest.raises(NotImplementedError):
-        md(cu, "emt", warmup_steps=50, sample_interval=1000,
+    with pytest.raises(TypeError):
+        md(cu, "emt", ensemble="NPT", steps=1, warmup_steps=50,
+           sample_interval=1000, bulk_modulus_guess=None,
            guard_config=_BULK_CU_GUARD, name="i1test")
     run_dirs = sorted(Path("runs").glob("i1test-*"))
     assert run_dirs, "run directory should have been created"

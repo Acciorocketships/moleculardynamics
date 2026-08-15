@@ -1,0 +1,13 @@
+# simulation outputs — never commit trajectories
+runs/
+
+# python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+build/
+dist/
+
+# macOS
+.DS_Store

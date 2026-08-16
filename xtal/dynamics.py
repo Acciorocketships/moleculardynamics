@@ -112,6 +112,20 @@ class _Logger:
                 fh.writelines(self.buffer)
             self.buffer.clear()
 
+    def persist_frame(self, ua) -> None:
+        """Strip FixCom and (if save_velocities is False) zero momenta,
+        then write to the trajectory -- the exact treatment every
+        persisted frame gets, whether written at normal sample cadence,
+        as an in-run offending frame, or by md()'s own mandatory
+        post-loop final check (review round 3). Factored out of __call__
+        so all three call sites share one definition of "a persisted
+        frame" rather than three copies of the same three lines.
+        """
+        frame = without_fixcom(ua)
+        if not self.save_velocities:
+            frame.set_momenta(np.zeros((len(frame), 3)))
+        self.traj.write(frame)
+
     def observer(self, dyn):
         """Bind this logger to one Dynamics instance as an attach() target.
 
@@ -146,16 +160,13 @@ class _Logger:
         trip = self.engine.check_scalars(self.step, row)
         frame_written = False
         if trip is None and self.step % self.sample == 0:
-            # without_fixcom() both copies (so the live, still-running
+            # persist_frame() both copies (so the live, still-running
             # self.atoms is never mutated) and strips any internal FixCom
             # constraint -- persisted frames must come back clean, since
             # Trajectory.last_atoms()/.frames() read straight from this
             # file and a stale FixCom would silently corrupt any later
             # atoms.set_velocities() call downstream of them.
-            frame = without_fixcom(ua)
-            if not self.save_velocities:
-                frame.set_momenta(np.zeros((len(frame), 3)))
-            self.traj.write(frame)
+            self.persist_frame(ua)
             frame_written = True
             trip = self.engine.check_frame(self.step, ua)
         if trip is not None:
@@ -171,10 +182,7 @@ class _Logger:
             # this second copy was never zeroed.
             self.flush()
             if not frame_written:
-                offending = without_fixcom(self.user_view(self.atoms))
-                if not self.save_velocities:
-                    offending.set_momenta(np.zeros((len(offending), 3)))
-                self.traj.write(offending)
+                self.persist_frame(self.user_view(self.atoms))
             raise _GuardStop(trip)
 
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -358,19 +366,42 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
             # production steps was previously invisible, and a run
             # producing zero or one sampled frames had NO coordination
             # enforcement at all. Mirrors relax()'s own mandatory final
-            # check (xtal/relax.py): the true final geometry -- what this
-            # Trajectory actually reports via last_atoms()/scalars, whether
-            # the run finished normally or was cut short by the walltime
-            # budget -- must always be checked once, unconditionally.
-            # coordination_persistence=1 overrides the configured
-            # persistence for this one guaranteed check, for the same
-            # reason relax()'s does: there is no future check_frame call
-            # coming after this one for a change to "persist" into.
-            final_trip = engine.check_frame(
-                logger.step, logger.user_view(logger.atoms),
-                coordination_persistence=1)
+            # check (xtal/relax.py, via GuardEngine.check_final -- see its
+            # docstring for why persistence is bypassed here): the true
+            # final geometry, whether the run finished normally or was cut
+            # short by the walltime budget, must always be checked once,
+            # unconditionally.
+            final_atoms = logger.user_view(logger.atoms)
+            final_trip = engine.check_final(logger.step, final_atoms)
             if final_trip is not None:
                 guard_trip = final_trip
+                # Review round 3: this final check lives outside
+                # _Logger.__call__, so unlike an in-run trip (which
+                # __call__ always persists before raising -- see I2 /
+                # test_guard_trip_does_not_duplicate_frame_and_honors_
+                # save_velocities) nothing had written this offending
+                # frame to disk. frames.traj -- the crash-safe on-disk
+                # record a caller inspects after a failure -- must end at
+                # the SAME geometry this trip is reported against, not one
+                # sample_interval short of it (exactly the class of trip
+                # this round's final check newly makes detectable: ones
+                # visible only in the previously-blind tail).
+                #
+                # Skip the write ONLY if a frame for this exact step
+                # already exists: logger.step landing on a
+                # sample_interval multiple means _Logger.__call__'s own
+                # periodic write already persisted this identical geometry
+                # during the run itself (unconditionally, before that same
+                # call's own check_frame ever ran) -- writing it again
+                # would duplicate it, exactly like the in-run path above
+                # already guards against via `frame_written`. logger.step
+                # == 0 can only happen if no observer call ever ran at all
+                # (e.g. warmup_steps=steps=0), in which case no frame
+                # exists yet regardless of the modulo.
+                already_written = (logger.step > 0
+                                   and logger.step % logger.sample == 0)
+                if not already_written:
+                    logger.persist_frame(final_atoms)
     finally:
         # Scalars are buffered (flush_every=1000) and the trajectory file
         # handle stays open for the whole run, so ANY exit path -- a guard

@@ -306,3 +306,30 @@ class GuardEngine:
                         return trip
             self._last_coord_step = step
         return None
+
+    def check_final(self, step: int, atoms: Atoms) -> Optional[GuardTrip]:
+        """The one mandatory, unconditional check relax() and md() each
+        make on the exact structure/geometry they are about to report,
+        regardless of guard_interval/sample_interval cadence (review
+        round 2, Important 1 / Important 2 -- factored out of both call
+        sites' near-duplicate logic per round 2 review feedback).
+
+        Equivalent to check_frame(step, atoms, coordination_persistence=1):
+        persistence exists to filter transient flicker across FUTURE
+        check_frame calls, and there is no future call coming after a
+        "final" check by definition, so a genuine coordination change
+        visible only in this last geometry must be reported immediately
+        rather than silently dropped for lack of a second observation that
+        will never arrive. This is also safe against the step-keyed
+        double-count check_frame itself guards against (see its docstring
+        and the `_last_coord_step` bookkeeping above): whether this call's
+        step coincides with the last periodic/sampled check's step or not,
+        a single genuinely-changed observation with persistence=1 trips
+        either way.
+
+        Callers that persist frames to disk (currently only md(), via
+        `_Logger`; relax() has no trajectory) are responsible for writing
+        the offending frame themselves when this returns a trip -- this
+        method only inspects, it has no notion of a run directory.
+        """
+        return self.check_frame(step, atoms, coordination_persistence=1)

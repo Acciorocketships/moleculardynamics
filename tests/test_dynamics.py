@@ -92,6 +92,111 @@ def test_coordination_guard_catches_change_in_unsampled_tail(tmp_path, monkeypat
     assert out.step == 120
 
 
+def test_coordination_guard_final_trip_persists_offending_frame_to_disk(tmp_path, monkeypatch):
+    """Review round 3: the post-loop final check lives outside
+    _Logger.__call__, which was historically the only place frames were
+    ever written -- and __call__ always persists the offending frame
+    before raising (I2 /
+    test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities),
+    so an in-run trip's on-disk record always matches what it reports. The
+    final check had no such treatment: it could report a trip while
+    frames.traj silently stopped one sample_interval short of the actual
+    offending geometry.
+
+    Same tail scenario as test_coordination_guard_catches_change_in_
+    unsampled_tail (steps=120, sample_interval=50, Cu-O distance 2.00 A at
+    step 50, 2.41 A at step 100 -- both still bonded and sampled normally
+    -- 2.57 A at the true final step 120, unbonded). frames.traj must end
+    with THAT geometry (matching RunFailure.atoms exactly), and frame
+    count must be exactly 3 (50, 100, and the new final frame) -- not 2
+    (frame missing) and not 4 (duplicated).
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dynamics_mod, "get_calculator",
+                        lambda *a, **kw: _ZeroForceCalculator())
+    atoms = Atoms("CuO", positions=[[10.0, 10.0, 10.0], [11.6, 10.0, 10.0]],
+                 cell=[20.0, 20.0, 20.0], pbc=True)
+    v = np.zeros((2, 3))
+    v[1, 0] = 0.082
+    atoms.set_velocities(v)
+    cfg = GuardConfig(modes={"com_drift": "off"})
+    out = md(atoms, "emt", ensemble="NVE", T=300.0, steps=120,
+             warmup_steps=0, sample_interval=50, seed=1,
+             init_velocities=False, guard_config=cfg)
+    assert not out.ok and out.guard == "coordination"
+    with ase.io.Trajectory(out.run_dir.frames_traj) as traj:
+        frames = list(traj)
+    assert len(frames) == 3, f"expected 3 frames (50, 100, final@120), got {len(frames)}"
+    last_dist = np.linalg.norm(frames[-1].positions[1] - frames[-1].positions[0])
+    offending_dist = np.linalg.norm(out.atoms.positions[1] - out.atoms.positions[0])
+    assert abs(last_dist - offending_dist) < 1e-9, \
+        f"on-disk last frame ({last_dist:.4f} A) must match RunFailure.atoms ({offending_dist:.4f} A)"
+    assert last_dist > 2.475, \
+        "the persisted final frame must be the UNBONDED (offending) geometry, not the stale step-100 one"
+
+
+def test_coordination_guard_final_trip_does_not_duplicate_already_written_frame(tmp_path, monkeypatch):
+    """Review round 3 (the converse direction): when the true final
+    production step lands exactly on a sample_interval multiple, a frame
+    for that geometry was ALREADY written by the normal periodic-cadence
+    path (unconditionally, before that same call's own check_frame ever
+    ran) before the post-loop final check even runs -- persisting it again
+    would silently duplicate that exact frame.
+
+    Calibrated so the ligand loss becomes visible exactly at that boundary
+    step (steps=100, sample_interval=50 -- 100 is both the true final
+    production step and a sample_interval multiple): bonded at step 50
+    (2.14 A), unbonded at step 100 (2.68 A). The periodic in-run check at
+    step 100 already wrote this geometry as an ordinary sampled frame and
+    did not itself trip (a single fresh observation is below the default
+    persistence=2); the post-loop final check then re-evaluates the
+    IDENTICAL step/geometry and DOES trip (persistence=1 override), but
+    must recognize the frame already exists rather than writing a second
+    copy of it.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dynamics_mod, "get_calculator",
+                        lambda *a, **kw: _ZeroForceCalculator())
+    atoms = Atoms("CuO", positions=[[10.0, 10.0, 10.0], [11.6, 10.0, 10.0]],
+                 cell=[20.0, 20.0, 20.0], pbc=True)
+    v = np.zeros((2, 3))
+    v[1, 0] = 0.11
+    atoms.set_velocities(v)
+    cfg = GuardConfig(modes={"com_drift": "off"})
+    out = md(atoms, "emt", ensemble="NVE", T=300.0, steps=100,
+             warmup_steps=0, sample_interval=50, seed=1,
+             init_velocities=False, guard_config=cfg)
+    assert not out.ok and out.guard == "coordination"
+    assert out.step == 100
+    with ase.io.Trajectory(out.run_dir.frames_traj) as traj:
+        frames = list(traj)
+    assert len(frames) == 2, f"expected 2 frames (50, 100 -- no duplicate), got {len(frames)}"
+    last_dist = np.linalg.norm(frames[-1].positions[1] - frames[-1].positions[0])
+    offending_dist = np.linalg.norm(out.atoms.positions[1] - out.atoms.positions[0])
+    assert abs(last_dist - offending_dist) < 1e-9
+
+
+def test_coordination_guard_final_check_does_not_alter_frames_on_clean_completion(cu):
+    """Negative case (review round 3): a normally-completed run, where
+    nothing ever trips, must end up with EXACTLY the frames
+    sample_interval cadence alone produces -- the new mandatory final
+    check must never silently append an extra frame just because it ran.
+    400 total steps (100 warmup + 300 production) at sample_interval=50
+    -> frames at steps 50,100,...,400 -> exactly 8, matching
+    without_fixcom's ordinary cadence with no final-check involvement at
+    all (400 is itself a sample_interval multiple, so even if this test's
+    calibration coincided with a boundary case, the "already written"
+    guard would still keep the count at 8, not 9).
+    """
+    t = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=300,
+           warmup_steps=100, sample_interval=50, seed=11)
+    assert t.ok, getattr(t, "message", "")
+    assert t.n_frames == 8
+    with ase.io.Trajectory(t.run_dir.frames_traj) as traj:
+        frames = list(traj)
+    assert len(frames) == 8
+
+
 def test_coordination_guard_wiring_uses_persistence_override_only_on_final_call(cu, monkeypatch):
     """Review round 2, Important 2 (the wiring itself): capture every
     check_frame call md() makes via a spy on GuardEngine.check_frame and

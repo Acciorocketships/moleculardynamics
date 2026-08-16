@@ -3,7 +3,9 @@ import numpy as np
 import pytest
 import ase.io
 from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
 from ase.constraints import FixAtoms, FixCom
+import xtal.dynamics as dynamics_mod
 from xtal.dynamics import md
 from xtal.guards import GuardConfig
 from xtal.relax import relax
@@ -14,6 +16,29 @@ def short_md(atoms, **kw):
                     sample_interval=50, seed=11)
     defaults.update(kw)
     return md(atoms, "emt", **defaults)
+
+
+class _ZeroForceCalculator(Calculator):
+    """Deterministic, dependency-free stand-in for a real potential: always
+    reports zero energy/forces/stress regardless of atomic positions. Lets
+    a test drive a REAL ase.md.verlet.VelocityVerlet integrator through a
+    known ballistic trajectory (an atom given an initial velocity coasts in
+    a straight line at constant speed, exactly like the existing
+    test_positions_never_wrapped fixture above -- zero net force there too,
+    just via EMT's near-zero interaction at long range rather than a fake
+    calculator) without needing any actual chemistry package -- this
+    project's only installed calculator (EMT) is elemental-metal-only and
+    has no parameters for O, so there is no way to build a genuine
+    metal-ligand system with it at all.
+    """
+    implemented_properties = ["energy", "forces", "stress"]
+
+    def calculate(self, atoms=None, properties=("energy", "forces"),
+                  system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        n = len(atoms)
+        self.results = {"energy": 0.0, "forces": np.zeros((n, 3)),
+                        "stress": np.zeros(6)}
 
 
 def test_coordination_guard_armed_survives_full_run(cu):
@@ -30,6 +55,74 @@ def test_coordination_guard_armed_survives_full_run(cu):
            warmup_steps=100, sample_interval=50, seed=11)
     assert t.ok, getattr(t, "message", "")
     assert t.summary["status"] == "completed"
+
+
+def test_coordination_guard_catches_change_in_unsampled_tail(tmp_path, monkeypatch):
+    """Review round 2, Important 2: check_frame previously only ran at
+    sample_interval cadence (see _Logger.__call__), so a coordination
+    change appearing ONLY after the last sampled frame was silently
+    invisible -- verified before this fix: md(steps=120,
+    sample_interval=50) called check_frame at production steps 50 and 100
+    only, never at the true final step 120.
+
+    A synthetic Cu-O "molecule" (O given a constant ballistic velocity via
+    _ZeroForceCalculator, Cu stationary, NVE) is calibrated so the Cu-O
+    distance clears the 2.475 A coordination cutoff (1.25 x the Cu+O
+    covalent radius sum) only between production steps 100 and 120: 2.00 A
+    at step 50, 2.41 A at step 100 (both still bonded -- coordination
+    unchanged, no trip at either sampled check), 2.57 A at step 120 (bond
+    broken) -- a real, permanent change that, before this fix, no
+    check_frame call would ever see.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dynamics_mod, "get_calculator",
+                        lambda *a, **kw: _ZeroForceCalculator())
+    atoms = Atoms("CuO", positions=[[10.0, 10.0, 10.0], [11.6, 10.0, 10.0]],
+                 cell=[20.0, 20.0, 20.0], pbc=True)
+    v = np.zeros((2, 3))
+    v[1, 0] = 0.082
+    atoms.set_velocities(v)
+    cfg = GuardConfig(modes={"com_drift": "off"})  # single ballistic atom;
+                                                    # irrelevant to this probe
+    out = md(atoms, "emt", ensemble="NVE", T=300.0, steps=120,
+             warmup_steps=0, sample_interval=50, seed=1,
+             init_velocities=False, guard_config=cfg)
+    assert not out.ok, "a real, tail-only ligand loss must be reported"
+    assert out.guard == "coordination"
+    assert out.step == 120
+
+
+def test_coordination_guard_wiring_uses_persistence_override_only_on_final_call(cu, monkeypatch):
+    """Review round 2, Important 2 (the wiring itself): capture every
+    check_frame call md() makes via a spy on GuardEngine.check_frame and
+    assert only the LAST one (the mandatory post-loop final check) passes
+    coordination_persistence=1 -- every periodic sampled-frame call must
+    pass None (the engine's own configured default). Mirrors
+    test_relax.py's equivalent wiring test for relax()'s final check.
+    """
+    from xtal.guards import GuardEngine
+    r = relax(cu, "emt")  # BEFORE the spy: relax() also uses GuardEngine.
+                          # check_frame internally, and the class-level
+                          # patch below would otherwise capture ITS calls
+                          # too (confirmed empirically), conflating two
+                          # separate call sequences.
+    calls = []
+    original = GuardEngine.check_frame
+
+    def spy(self, step, atoms, *, coordination_persistence=None):
+        calls.append((step, coordination_persistence))
+        return original(self, step, atoms,
+                        coordination_persistence=coordination_persistence)
+
+    monkeypatch.setattr(GuardEngine, "check_frame", spy)
+    out = md(r, "emt", ensemble="NVT", T=300.0, steps=30,
+             warmup_steps=0, sample_interval=10, seed=1)
+    assert out.ok, getattr(out, "message", "")
+    assert calls, "check_frame should have been called at least once"
+    *periodic_calls, final_call = calls
+    assert final_call[1] == 1, f"final check_frame call must override persistence to 1, got {calls}"
+    assert all(p is None for _, p in periodic_calls), \
+        f"only the guaranteed final check should override persistence, got {calls}"
 
 
 def test_nvt_runs_and_logs(cu):

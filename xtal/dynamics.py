@@ -200,6 +200,19 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     (returns RunFailure); a wall-time budget can also stop it early (still
     returns a Trajectory, with summary()["stopped_reason"] == "walltime").
 
+    check_frame (which includes the coordination guard) only ever runs at
+    sample_interval cadence during the run itself -- so after the run loop
+    exits normally or via a walltime stop (not a guard trip, which already
+    has a definitive answer), the true final production geometry gets one
+    more mandatory, unconditional check_frame call, exactly mirroring
+    relax()'s own guaranteed final check. Without it, a change appearing
+    only after the last sampled frame (a blind tail up to sample_interval
+    steps long, or the WHOLE run if it produced zero or one sampled frames)
+    would never be checked at all. That final call also overrides the
+    coordination guard's persistence requirement to 1: persistence exists
+    to filter flicker across FUTURE observations, and there is none coming
+    after this one.
+
     ensemble="NPT" runs flexible-cell NPT (ase.md.npt.NPT, i.e. combined
     Nose-Hoover thermostat + Parrinello-Rahman barostat): both the size AND
     shape of the cell respond to the target pressure. Internally this runs
@@ -337,6 +350,27 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         except _Stop:
             stopped_reason = "walltime"
             run_dir.log_event("stopped: walltime budget reached")
+
+        if guard_trip is None:
+            # check_frame above only ever ran at sample_interval cadence
+            # (see _Logger.__call__) -- with the default sample_interval=
+            # 100, a change first appearing anywhere in the last <100
+            # production steps was previously invisible, and a run
+            # producing zero or one sampled frames had NO coordination
+            # enforcement at all. Mirrors relax()'s own mandatory final
+            # check (xtal/relax.py): the true final geometry -- what this
+            # Trajectory actually reports via last_atoms()/scalars, whether
+            # the run finished normally or was cut short by the walltime
+            # budget -- must always be checked once, unconditionally.
+            # coordination_persistence=1 overrides the configured
+            # persistence for this one guaranteed check, for the same
+            # reason relax()'s does: there is no future check_frame call
+            # coming after this one for a change to "persist" into.
+            final_trip = engine.check_frame(
+                logger.step, logger.user_view(logger.atoms),
+                coordination_persistence=1)
+            if final_trip is not None:
+                guard_trip = final_trip
     finally:
         # Scalars are buffered (flush_every=1000) and the trajectory file
         # handle stays open for the whole run, so ANY exit path -- a guard

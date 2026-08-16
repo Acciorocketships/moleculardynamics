@@ -115,20 +115,63 @@ def test_coordination_counts_ligands_not_metal_metal_contacts():
 
 
 def test_coordination_ignores_pure_metal_metal_metal_changes():
-    """Fix #1 directly: bulk Cu has no ligands at all, so its coordination
-    is always 0 and the guard can never fire on it, regardless of how the
-    metal-metal geometry (bond count, second-shell membership, etc.)
-    changes. Reproduces the exact setup that used to trip on this fixture
-    (deleting near neighbours of atom 0) and asserts it no longer does --
-    this is the ~64%-of-steps false positive on bulk fcc Cu at 300 K,
-    reduced to its static, deterministic core.
+    """Fix #1, exercised through check_frame (not just _coordination()
+    directly, which test_coordination_counts_ligands_not_metal_metal_
+    contacts above already pins) and made to GENUINELY discriminate a
+    fix-#1 regression: coordination_persistence=1 means a single
+    check_frame call is enough to trip if the ligand filter regresses back
+    to counting metal-metal contacts. This matters -- a mutation test
+    (revert _coordination to metal-metal counting, keep the default
+    persistence=2) showed a version of this test at the default
+    persistence still PASSED, because a single check_frame call can never
+    satisfy persistence=2 regardless of whether _coordination is correct;
+    it was accidentally being saved by the persistence gate, not by fix #1
+    (review round 2, Important 3).
+
+    Correctness note (review round 2, Important 4): this does NOT claim
+    "the guard can never fire on a pure-metal system, period" -- that
+    would be false (see test_coordination_missing_atom_is_detected below:
+    a metal atom that disappears entirely still trips, via the same
+    `current is None` path any other missing atom would). It claims only
+    that ligand coordination is blind to metal-metal GEOMETRY among atoms
+    that continue to exist -- bulk Cu has no non-metal neighbours to lose,
+    gain, or miscount, so its ligand count stays 0 no matter how its
+    metal-metal neighbour shells rearrange. Reproduced by MOVING (not
+    deleting) a near-neighbour of atom 0 far away in a padded cell -- every
+    original atom index still exists, so there is no missing-atom signal
+    to confound this with; confirmed the old (metal-metal-counting)
+    _coordination reports atom 0's raw neighbour count changing 12 -> 2
+    for this exact move, so this move is a genuine discriminator, not a
+    no-op.
     """
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
-    eng = make_engine(atoms)
+    moved = atoms.copy()
+    moved.set_cell(atoms.cell[:] * 4, scale_atoms=False)  # vacuum padding
+    moved.positions[1] += [15.0, 15.0, 15.0]              # far from atom 0
+    eng = make_engine(atoms, coordination_persistence=1)
+    trip = eng.check_frame(2, moved)
+    assert trip is None
+
+
+def test_coordination_missing_atom_is_detected():
+    """Restores the coverage test_coordination_ignores_pure_metal_metal_
+    metal_changes used to (mis)claim, correctly attributed this time
+    (review round 2, Important 4): a metal atom that disappears entirely
+    (deleted from the structure) is a distinct, always-detected event via
+    check_frame's `current is None` branch -- the same persistence-gated
+    path used for any other coordination change. This is NOT contradicted
+    by fix #1's ligand-only filtering, which only concerns SURVIVING
+    atoms' metal-metal neighbours (see the test above).
+    coordination_persistence=1 isolates detection from timing, matching
+    test_coordination_guard_detects_real_ligand_loss's pattern.
+    """
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    eng = make_engine(atoms, coordination_persistence=1)
     broken = atoms.copy()
     del broken[[1, 2, 3]]
     trip = eng.check_frame(2, broken)
-    assert trip is None
+    assert trip is not None and trip.guard == "coordination"
+    assert "missing" in trip.message
 
 
 def test_coordination_guard_detects_real_ligand_loss():
@@ -183,6 +226,73 @@ def test_coordination_persistence_is_configurable():
     assert eng.check_frame(1, changed) is None
     assert eng.check_frame(2, changed) is None      # still short of 3
     trip = eng.check_frame(3, changed)
+    assert trip is not None and trip.guard == "coordination"
+
+
+def test_coordination_persistence_rejects_non_positive():
+    """Review round 2, MINOR 7: <= 0 used to silently behave like 1 (any
+    non-positive threshold is trivially satisfied the instant an atom is
+    ever observed as changed) instead of erroring -- a confusing,
+    undocumented footgun rather than a crash. GuardConfig must now reject
+    it loudly at construction time.
+    """
+    with pytest.raises(ValueError, match=r"coordination_persistence"):
+        GuardConfig(coordination_persistence=0)
+    with pytest.raises(ValueError, match=r"coordination_persistence"):
+        GuardConfig(coordination_persistence=-1)
+
+
+def test_coordination_persistence_field_after_modes():
+    """Review round 2, MINOR 6 regression guard: coordination_persistence
+    must stay declared AFTER `modes` in GuardConfig's field order --
+    GuardConfig is a public export, and a positional caller written
+    against the pre-existing field order would otherwise have their
+    `modes` argument silently rebound to coordination_persistence instead.
+    """
+    import dataclasses
+    names = [f.name for f in dataclasses.fields(GuardConfig)]
+    assert names.index("modes") < names.index("coordination_persistence")
+
+
+def test_coordination_persistence_override_reports_immediately():
+    """The override relax() and md() each pass on their own mandatory,
+    unconditional final check (review round 2, Important 1 / Important 2):
+    coordination_persistence=1 passed directly to check_frame trips on a
+    SINGLE observation of a genuine change, regardless of the engine's own
+    configured persistence (here, the default 2) -- this is what lets a
+    change visible only in a truly final geometry (never observed at any
+    earlier periodic/cadence check) still get reported, rather than
+    silently needing a second observation that will never come.
+    """
+    ref = _cuprite()
+    eng = make_engine(ref)  # default coordination_persistence == 2
+    changed = _cuprite_with_ligand_displaced()
+    trip = eng.check_frame(1, changed, coordination_persistence=1)
+    assert trip is not None and trip.guard == "coordination"
+
+
+def test_coordination_persistence_does_not_double_count_same_step():
+    """Review round 2, Important 1: relax()'s and md()'s mandatory final
+    check_frame call can coincide -- same step, same unchanged Atoms --
+    with the LAST periodic in-run/sampled check whenever convergence (or
+    the last production step) lands exactly on a guard_interval/
+    sample_interval boundary. Before this fix, that coincidence silently
+    inflated the persistence streak: two check_frame(20, moved) calls on
+    one never-advanced Atoms went None -> GuardTrip under the default
+    persistence=2, purely from being asked about the IDENTICAL frame
+    twice, not from two genuinely distinct observations. Reproduced
+    directly at the engine level, independent of relax()/md()'s own
+    final-check wiring (covered separately in test_relax.py/
+    test_dynamics.py).
+    """
+    ref = _cuprite()
+    eng = make_engine(ref)  # default coordination_persistence == 2
+    changed = _cuprite_with_ligand_displaced()
+    assert eng.check_frame(20, changed) is None    # streak 1 < 2
+    assert eng.check_frame(20, changed) is None    # SAME step: must not double-count
+    # a genuinely distinct THIRD observation (a different step) still
+    # accumulates normally and completes persistence:
+    trip = eng.check_frame(21, changed)
     assert trip is not None and trip.guard == "coordination"
 
 

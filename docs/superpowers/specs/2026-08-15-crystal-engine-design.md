@@ -327,7 +327,7 @@ be set to `fail` (default) or `warn`.
 | COM drift | \|v_COM\| > 10 × √(k_B·T/M_total) after zeroing | flying-ice-cube; corrupted future MSD |
 | Min-image width | min perpendicular width < 2×cutoff + 0.5 Å | self-interaction (checked at load AND during NPT — cells shear) |
 | Cell skew | any cell angle < 40° or > 140° | drift toward degenerate lattice (warn-only default) |
-| Metal coordination | coordination number of any metal center changes vs post-relax reference (neighbors within 1.25 × Σ covalent radii), checked at sampled frames | mishandled metal–ligand bonding — the documented uMLIP weak spot on organic linkers; the guard for *this project's* chemistry |
+| Metal coordination | ligand (metal↔non-metal only, NOT metal–metal) coordination number of any metal center changes vs post-relax reference (neighbors within 1.25 × Σ covalent radii), sustained for `coordination_persistence` (default 2) consecutive checks | mishandled metal–ligand bonding — the documented uMLIP weak spot on organic linkers; the guard for *this project's* chemistry. Metal–metal contacts are excluded and persistence is required specifically so ordinary thermal flicker in close-packed metals (bulk fcc Cu, Cu paddlewheels, Zr₆ oxo SBUs) doesn't false-trip; a pure-metal system has no ligands at all and is structurally inert to this guard (Task 15) |
 
 On trip: stop, flush scalars, save offending frame, return `RunFailure`.
 Principle: never return a number we cannot defend.

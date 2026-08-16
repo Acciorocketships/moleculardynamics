@@ -10,8 +10,12 @@ results produced across those separate environments after the fact.
 validate_structure()'s guard configuration for its md() call flows through
 its existing `md_kwargs` dict (forwarded verbatim to dynamics.md(), which
 already accepts a `guard_config` keyword) -- there is no separate top-level
-parameter for it. See tests/test_harness.py for the coordination-guard
-workaround this project's bulk-Cu fixtures need, applied the same way here.
+parameter for it. No override is needed for this project's own bulk-Cu
+fixtures (Task 15): the coordination guard counts only metal<->non-metal
+(ligand) neighbours, so an elemental-metal reference structure like
+`cu_test` has no ligands to lose or gain and the guard is structurally
+inert to it -- md_kwargs is available for a real caller's own guard
+tuning, not to work around this guard.
 
 Because most machines only ever have a subset of those ML potential
 packages installed, validate_structure() catches the ModuleNotFoundError

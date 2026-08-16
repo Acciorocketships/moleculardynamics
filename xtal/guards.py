@@ -34,10 +34,29 @@ class GuardConfig:
     skew_low: float = 40.0              # degrees
     skew_high: float = 140.0
     coordination_factor: float = 1.25   # x sum covalent radii = bonded
+    modes: dict = field(default_factory=dict)  # guard -> fail|warn|off
+    # Placed AFTER `modes` deliberately (review round 2, MINOR 6):
+    # GuardConfig is a public export and nothing in-repo constructs it
+    # positionally, but an external positional caller written against the
+    # pre-existing field order would otherwise have their `modes` argument
+    # silently rebound to this field instead.
     coordination_persistence: int = 2   # consecutive check_frame calls a
                                          # coordination change must survive
                                          # before it is reported
-    modes: dict = field(default_factory=dict)  # guard -> fail|warn|off
+
+    def __post_init__(self):
+        # Review round 2, MINOR 7: <= 0 used to silently behave like 1 (the
+        # persistence loop's `streak >= persistence` comparison is trivially
+        # true for a non-positive threshold the moment a single atom is
+        # ever observed as changed) -- not a crash, just a confusing,
+        # undocumented "persistence is effectively off" footgun. Reject it
+        # loudly instead.
+        if self.coordination_persistence < 1:
+            raise ValueError(
+                "coordination_persistence must be >= 1 (got "
+                f"{self.coordination_persistence}); it counts consecutive "
+                "check_frame observations, so anything less than 1 has no "
+                "well-defined meaning.")
 
 
 class GuardEngine:
@@ -53,6 +72,14 @@ class GuardEngine:
         self._natoms = len(atoms0)
         self._ref_coord = self._coordination(atoms0)
         self._coord_streak: dict[int, int] = {}
+        # Tracks the `step` argument of the most recent check_frame call
+        # that evaluated coordination, so a repeated check of the identical
+        # step (relax()'s and md()'s own mandatory final check colliding
+        # with the last periodic/sampled check when convergence or the
+        # last production step lands exactly on a guard_interval/
+        # sample_interval boundary) cannot double-count one real
+        # observation as two. See check_frame's coordination block.
+        self._last_coord_step: Optional[int] = None
 
     # -- helpers ------------------------------------------------------------
     def _mode(self, guard: str) -> str:
@@ -105,6 +132,21 @@ class GuardEngine:
 
         Bond criterion: d_ij < coordination_factor * (r_i + r_j), matching
         ASE's per-atom cutoff combination cutoff[i] + cutoff[j].
+
+        Consequence (review round 2, MINOR 5 -- this was previously written
+        down only in a test docstring, which itself overclaimed it): a
+        pure-metal system has no non-metal atoms to count as ligands at
+        all, so EVERY metal atom's returned coordination is always exactly
+        0, regardless of how its metal-metal neighbours move, appear, or
+        disappear -- this guard is structurally inert to that class of
+        change. It is NOT inert to a metal atom itself disappearing from
+        `atoms` entirely (deletion): check_frame's `current is None`
+        branch below still treats that as a distinct, still-fully-detected
+        change like any other, via the same persistence gate. Real
+        structural destruction among a pure-metal system's surviving atoms
+        (fusion, a cell collapse) is caught by the close_contact and
+        volume_drift guards instead -- this one was never the right tool
+        for that and deliberately stays out of the way.
         """
         metals = self._metal_indices(atoms)
         if not metals:
@@ -169,7 +211,20 @@ class GuardEngine:
                     return trip
         return None
 
-    def check_frame(self, step: int, atoms: Atoms) -> Optional[GuardTrip]:
+    def check_frame(self, step: int, atoms: Atoms, *,
+                    coordination_persistence: Optional[int] = None) -> Optional[GuardTrip]:
+        """`coordination_persistence`, if given, OVERRIDES self.cfg.
+        coordination_persistence for this call's coordination check only
+        (every other check in this method is unaffected). relax() and
+        md() each pass 1 here on their own mandatory, unconditional final
+        check of the structure they are about to report: persistence
+        exists to filter transient flicker across FUTURE observations, but
+        there is no future observation coming after a "final" check by
+        definition, so a genuine change visible only in that last geometry
+        must be reported immediately rather than silently dropped for lack
+        of a second sample that will never arrive (review round 2,
+        Important 1 / Important 2).
+        """
         widths = perpendicular_widths(atoms.cell[:])
         need = 2 * self.cutoff + self.cfg.min_width_margin
         if widths.min() < need:
@@ -202,25 +257,52 @@ class GuardEngine:
 
         if self._ref_coord:
             now = self._coordination(atoms)
+            persistence = (self.cfg.coordination_persistence
+                          if coordination_persistence is None
+                          else coordination_persistence)
+            # Key the streak on the STEP NUMBER, not merely "a call
+            # happened": relax() and md() each guarantee one extra,
+            # unconditional check of their true final geometry, and that
+            # final check can legitimately coincide -- same step, same
+            # Atoms -- with the last periodic in-run/sampled check when
+            # convergence (or the last production step) lands exactly on a
+            # guard_interval/sample_interval boundary. Without this guard,
+            # that single real observation would get counted TWICE,
+            # artificially satisfying coordination_persistence with only
+            # one genuinely distinct frame (verified: two check_frame(20,
+            # moved) calls on one never-advanced Atoms used to go
+            # None -> GuardTrip under persistence=2, purely from being
+            # asked about the identical frame twice).
+            repeat_step = (step == self._last_coord_step)
             for i, n0 in self._ref_coord.items():
                 current = now.get(i)
                 changed = current != n0
-                # A change must survive coordination_persistence CONSECUTIVE
-                # check_frame calls before it is reported. Physically: a
-                # genuine ligand dissociation is permanent and keeps
-                # incrementing this streak every call, while a thermal
-                # flicker reverts and resets it to 0 on the very next call
-                # that matches the reference again. This is what lets the
-                # guard stay armed on metal-ligand bonding (real, sustained
-                # changes still trip) while ignoring the sub-cutoff flicker
-                # inherent to close-packed metal-metal contacts.
-                self._coord_streak[i] = self._coord_streak.get(i, 0) + 1 if changed else 0
-                if changed and self._coord_streak[i] >= self.cfg.coordination_persistence:
+                if changed:
+                    if not repeat_step:
+                        self._coord_streak[i] = self._coord_streak.get(i, 0) + 1
+                    # else: this exact step was already counted for atom i
+                    # (by this same call, on an earlier iteration is
+                    # impossible -- each atom appears once per call -- or
+                    # by a previous call at this identical step number);
+                    # leave the streak as it stood, don't count it twice.
+                else:
+                    self._coord_streak[i] = 0
+                if changed and self._coord_streak.get(i, 0) >= persistence:
                     if current is None:
                         msg = f"metal atom {i} missing"
                     else:
                         msg = f"metal atom {i} coordination {n0} -> {current}"
                     trip = self._emit("coordination", step, msg)
                     if trip:
+                        # NOTE: this early return skips streak bookkeeping
+                        # (and last-step bookkeeping below) for any metal
+                        # atoms later in _ref_coord's iteration order.
+                        # Harmless in practice: a fail-mode trip ends the
+                        # run immediately via _GuardStop (see md()/relax()),
+                        # so there is no future call for a stale streak to
+                        # corrupt. In warn/off mode _emit returns None
+                        # here, so the loop simply continues and every
+                        # atom's bookkeeping still runs this call.
                         return trip
+            self._last_coord_step = step
         return None

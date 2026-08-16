@@ -114,7 +114,21 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     # interval). Guards are the primary correctness mechanism, so the
     # structure we are about to report energy/forces/stress for must itself
     # be checked, unconditionally, regardless of the interval.
-    final_trip = engine.check_frame(opt.nsteps, atoms)
+    #
+    # coordination_persistence=1 (review round 2, Important 1): this
+    # guarantee was silently defeated by the coordination guard's own
+    # persistence gate (default 2) -- a coordination change visible ONLY in
+    # this final geometry (never seen by the periodic check above, e.g. a
+    # relaxation that converges in fewer than guard_interval steps) would
+    # need a SECOND future check_frame call to satisfy persistence, and
+    # there is no future call after this one. Overriding to 1 here reports
+    # it immediately instead of silently dropping it. This also makes the
+    # trip decision robust to opt.nsteps landing exactly on a
+    # guard_interval boundary (so this call and the periodic one above
+    # inspect the identical step/geometry): GuardEngine.check_frame keys
+    # its persistence streak on the step number, so that coincidence is
+    # never double-counted as two distinct observations either.
+    final_trip = engine.check_frame(opt.nsteps, atoms, coordination_persistence=1)
     if final_trip is not None:
         return RunFailure(guard=final_trip.guard, step=final_trip.step,
                           message=final_trip.message, atoms=atoms.copy(),

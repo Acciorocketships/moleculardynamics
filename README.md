@@ -28,7 +28,9 @@ the model's interaction cutoff, both return a `RunFailure` naming the
 `min_image` guard rather than silently building a supercell — energy is
 extensive, so a silent supercell would silently change every extensive
 quantity in the result. Supercell explicitly instead:
-`load(path, cutoff=...)` or `make_supercell(atoms, reps)`.
+`load(path, cutoff=...)` or `make_supercell(atoms, reps)` — both are
+importable straight from `xtal` (`from xtal import load, make_supercell`),
+same as everything else in this section.
 
 ## Install
 
@@ -118,18 +120,28 @@ and from ASE's internal units lives in `xtal/units.py` and nowhere else.
 
 The same operations are available from the shell; `xtal <cmd> --help` shows
 full options. The CLI is a thin wrapper — every flag maps directly to a
-Python API parameter, with the same default.
+Python API parameter, with the same default, with one deliberate exception:
+`xtal relax`/`xtal md` load with `auto_supercell=False` regardless of
+`load()`'s own default, so an undersized cell gets the identical clean
+`min_image` refusal `relax()`/`md()` themselves give, rather than a silent
+resize happening one call earlier, before either function ever sees the
+structure. Pass `--supercell` to opt back into the old auto-resize
+convenience; when it actually builds one, the CLI prints what it built
+(the repetition and the resulting atom count), not just the underlying
+`UserWarning`.
 
 ```bash
 xtal info                                          # registered models + availability
 xtal relax structure.cif --model emt
 xtal md structure.cif --model emt --ensemble NVT --T 300 --steps 5000
+xtal relax structure.cif --model emt --supercell   # auto-supercell instead of refusing
 xtal validate --models emt,mace-mp --set test       # --set smoke/full need curated CIFs, see below
 xtal scorecard scorecard/*.json                    # re-merge JSONs into one table
 ```
 
-A guard trip prints a short message (`FAILED guard=... step=... : ...`) and
-exits non-zero — never a traceback.
+A guard trip — including the `min_image` refusal on an undersized cell —
+prints a short message (`FAILED guard=... step=... : ...`) and exits
+non-zero — never a traceback.
 
 ## Validate before trusting
 

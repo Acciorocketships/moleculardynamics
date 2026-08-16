@@ -353,7 +353,7 @@ def test_scalars_survive_unexpected_exception(cu):
     assert len(lines) - 1 == 50   # header + all 50 buffered warmup rows
 
 
-def test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities(cu):
+def test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities(tmp_path, monkeypatch):
     """I2: when check_frame is what trips (as opposed to check_scalars),
     _Logger.__call__ must not write the offending frame a SECOND time --
     the sample-cadence write immediately above it in the same call already
@@ -362,19 +362,39 @@ def test_guard_trip_does_not_duplicate_frame_and_honors_save_velocities(cu):
     corrupts last_atoms() and bypasses save_velocities, since that first,
     correct write is the only one that goes through the zeroing path.
 
-    Forced deterministically (not dependent on thermal-noise luck):
-    min_width_margin=2.0 makes the guard's own required width
-    2*5.0 + 2.0 = 12 A, which exceeds cu's ~10.8 A cell (ensure_min_image's
-    fixed 0.5 A margin at md() entry still passes, since that check is
-    separate from the guard's configurable margin) -- so min_image trips on
-    the very first sampled frame, every run, regardless of dynamics.
+    Forced deterministically via close_contact rather than min_image (which
+    this test used before md()'s entry check honoured the caller's
+    GuardConfig.min_width_margin -- see
+    test_md_entry_check_honours_caller_min_width_margin): now that the
+    entry check and check_frame agree on the exact same margin, a structure
+    that clears the entry check can never trip min_image in check_frame
+    later either, so min_image can no longer serve as this test's forcing
+    mechanism.
+
+    Two Cu atoms 0.3 A apart (well under the close_contact threshold) in an
+    otherwise large-enough cell, run through the zero-force/energy/stress
+    calculator (so check_scalars -- epot, volume, com_drift, skew -- never
+    has anything to trip on) and given identical, non-zero velocities (so
+    their separation, and thus the close_contact trip, stays constant every
+    step while still giving save_velocities something real to zero) trips
+    close_contact in check_frame on the very first sampled frame, every
+    run, deterministically.
     """
-    cfg = GuardConfig(min_width_margin=2.0)
-    r = relax(cu, "emt")
-    out = md(r, "emt", ensemble="NVE", T=300.0, steps=10, warmup_steps=0,
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dynamics_mod, "get_calculator",
+                        lambda *a, **kw: _ZeroForceCalculator())
+    a = 11.0
+    atoms = Atoms("Cu2", positions=[[5.0, 5.0, 5.0], [5.3, 5.0, 5.0]],
+                 cell=[a, a, a], pbc=True)
+    v = np.zeros((2, 3))
+    v[:, 1] = 0.05                     # identical for both atoms: separation
+                                        # (and hence the trip) never changes
+    atoms.set_velocities(v)
+    cfg = GuardConfig(modes={"com_drift": "off"})  # irrelevant to this probe
+    out = md(atoms, "emt", ensemble="NVE", steps=10, warmup_steps=0,
              sample_interval=5, seed=1, guard_config=cfg,
-             save_velocities=False, name="i2test")
-    assert not out.ok and out.guard == "min_image"
+             init_velocities=False, save_velocities=False, name="i2test")
+    assert not out.ok and out.guard == "close_contact"
     with ase.io.Trajectory(out.run_dir.frames_traj) as traj:
         frames = list(traj)
     assert len(frames) == 1                            # not duplicated
@@ -472,6 +492,30 @@ def test_md_accepts_an_explicitly_supercelled_cell(cu, tmp_path, monkeypatch):
     small = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
     out = md(make_supercell(small, (2, 2, 2)), "emt", ensemble="NVT", T=300.0,
              steps=10, warmup_steps=0, sample_interval=10, seed=1)
+    assert out.ok, getattr(out, "message", "")
+
+
+def test_md_entry_check_honours_caller_min_width_margin(tmp_path, monkeypatch):
+    """md()'s undersized-cell entry check (xtal/dynamics.py, just above the
+    run-dir creation) used to call ensure_min_image(atoms, spec.cutoff,
+    auto=False) without a margin, so it silently used ensure_min_image's own
+    default (margin=0.5) instead of the caller's GuardConfig.min_width_margin
+    -- disagreeing with GuardEngine.check_frame, which always uses
+    2*cutoff + cfg.min_width_margin. relax() (which only ever goes through
+    check_frame/check_final, never ensure_min_image) honours the caller's
+    margin; md()'s entry check must match it.
+
+    cutoff=5.0 (emt) with min_width_margin=0.0 needs 2*5.0+0.0 = 10.0 A. A
+    10.32 A cell (bulk Cu, a=3.44, 3x3x3) clears that but NOT the old
+    hardcoded 2*5.0+0.5 = 10.5 A -- so this reproduces relax() accepting a
+    structure md() refused, on an identical cell, purely because the
+    caller's margin was ignored.
+    """
+    monkeypatch.chdir(tmp_path)
+    atoms = bulk("Cu", "fcc", a=3.44, cubic=True).repeat((3, 3, 3))
+    cfg = GuardConfig(min_width_margin=0.0)
+    out = md(atoms, "emt", ensemble="NVE", steps=5, warmup_steps=0,
+             sample_interval=5, seed=1, guard_config=cfg)
     assert out.ok, getattr(out, "message", "")
 
 

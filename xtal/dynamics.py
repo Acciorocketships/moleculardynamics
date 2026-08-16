@@ -290,9 +290,18 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     # of steps of pointless work; at "warn"/"off" the caller has
     # explicitly taken responsibility, so the run proceeds and the engine
     # handles it exactly as it does in relax().
+    #
+    # margin=cfg.min_width_margin, NOT ensure_min_image's own default
+    # (0.5): GuardEngine.check_frame always computes its min-image
+    # threshold as 2*cutoff + cfg.min_width_margin, so this entry check
+    # must use the same effective margin or it can disagree with
+    # check_frame (and with relax(), which only ever goes through
+    # check_frame/check_final) on the exact same structure whenever a
+    # caller sets a non-default min_width_margin.
     if cfg.mode_of("min_image") == "fail":
         try:
-            ensure_min_image(atoms, spec.cutoff, auto=False)
+            ensure_min_image(atoms, spec.cutoff, margin=cfg.min_width_margin,
+                             auto=False)
         except CellTooSmallError as exc:
             return RunFailure(
                 guard="min_image", step=0,

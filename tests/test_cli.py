@@ -1,13 +1,15 @@
 import json
 import ase.io
 from ase import Atoms
+from ase.build import bulk
 from xtal.cli import main
 
 
 def test_public_api_exports():
     import xtal
     for name in ("load", "relax", "md", "thermal_expansion",
-                 "available_models", "GuardConfig", "Trajectory"):
+                 "available_models", "GuardConfig", "Trajectory",
+                 "make_supercell"):
         assert hasattr(xtal, name), name
 
 
@@ -87,6 +89,92 @@ def test_cli_md_reports_guard_trip_cleanly(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "FAILED" in out and "guard=" in out
     assert "Traceback" not in out
+
+
+def _write_undersized_cu(tmp_path):
+    """32 atoms, 7.2 A cubic cell -- 2x2x2 conventional-cell repeat of
+    fcc Cu (a=3.6). EMT's min-image requirement is 2*5.0 cutoff + 0.5
+    margin = 10.5 A, so this clears no cutoff and needs a (2,2,2)
+    supercell (256 atoms) to satisfy it -- the exact structure from the
+    review's repro (`xtal md small.extxyz --model emt --ensemble NVT`
+    silently building (2,2,2) and reporting a=14.4 A for a 7.2 A input)."""
+    small = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    p = tmp_path / "small.extxyz"
+    ase.io.write(str(p), small)
+    return p
+
+
+def test_cli_relax_refuses_undersized_cell_by_default(tmp_path, capsys, monkeypatch):
+    """The CLI used to call structure.load(path, cutoff=...) with its
+    default auto_supercell=True, silently building a supercell even though
+    relax() itself refuses the exact same undersized cell with a clean
+    RunFailure naming the min_image guard. The CLI must give the same
+    refusal the Python API gives -- a readable non-zero exit, not a
+    traceback and not a silent resize that changes the atom count/basis
+    the reported energy and cell describe.
+    """
+    monkeypatch.chdir(tmp_path)
+    p = _write_undersized_cu(tmp_path)
+    code = main(["relax", str(p), "--model", "emt"])
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "min_image" in out
+    assert "Traceback" not in out
+
+
+def test_cli_md_refuses_undersized_cell_by_default(tmp_path, capsys, monkeypatch):
+    """Same contract as test_cli_relax_refuses_undersized_cell_by_default,
+    exercised through `xtal md` -- the command from the review's repro.
+    Small --steps/--warmup-steps only to keep this test fast; the refusal
+    must happen before any dynamics runs at all, so they should not matter
+    to the outcome -- if the (unfixed) CLI actually ran the full 50_000
+    step default on the silently-built 256-atom supercell instead of
+    refusing, this test would time out rather than merely fail, which is
+    itself part of what it is checking.
+    """
+    monkeypatch.chdir(tmp_path)
+    p = _write_undersized_cu(tmp_path)
+    code = main(["md", str(p), "--model", "emt", "--ensemble", "NVT",
+                 "--steps", "20", "--warmup-steps", "0",
+                 "--sample-interval", "10", "--seed", "1"])
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "min_image" in out
+    assert "Traceback" not in out
+
+
+def test_cli_relax_supercell_flag_builds_and_reports(tmp_path, capsys, monkeypatch):
+    """The opt-in escape hatch: with --supercell, the CLI builds the same
+    supercell load(..., auto_supercell=True) would, and (unlike a bare
+    warnings.warn, which pytest/most shells will not surface inline) the
+    output must actually say what was built and how many atoms resulted --
+    32 atoms at 7.2 A becomes a (2,2,2) supercell, 256 atoms, before relax()
+    ever runs.
+    """
+    monkeypatch.chdir(tmp_path)
+    p = _write_undersized_cu(tmp_path)
+    code = main(["relax", str(p), "--model", "emt", "--supercell"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "supercell" in out.lower()
+    assert "(2, 2, 2)" in out
+    assert "256" in out
+    assert "converged" in out
+
+
+def test_cli_md_supercell_flag_builds_and_reports(tmp_path, capsys, monkeypatch):
+    """Same opt-in contract as the relax case, through `xtal md`."""
+    monkeypatch.chdir(tmp_path)
+    p = _write_undersized_cu(tmp_path)
+    code = main(["md", str(p), "--model", "emt", "--ensemble", "NVT",
+                 "--steps", "20", "--warmup-steps", "0",
+                 "--sample-interval", "10", "--seed", "1", "--supercell"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "supercell" in out.lower()
+    assert "(2, 2, 2)" in out
+    assert "256" in out
+    assert "completed" in out
 
 
 def test_cli_scorecard(tmp_path, capsys):

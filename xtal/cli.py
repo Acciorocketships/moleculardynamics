@@ -3,6 +3,16 @@ every subcommand loads a structure, calls the matching public function with
 the matching default, and prints its result. Guard trips come back from
 relax()/md() as RunFailure (never raised), so every subcommand below reports
 them as a clean non-zero exit with a readable message -- not a traceback.
+
+One deliberate deviation from structure.load()'s own default: `relax` and
+`md` load with auto_supercell=False unless --supercell is passed, so an
+undersized cell gets the same clean min_image refusal relax()/md() give,
+rather than load()'s default of silently resizing before either function
+ever sees the structure -- a silent resize here would make the CLI more
+permissive than the API it wraps, on the exact same input. --supercell
+opts back into load()'s convenience, and prints what it built (reps, atom
+count) rather than relying on the warnings.warn() ensure_min_image already
+emits, which no shell surfaces inline as part of normal command output.
 """
 from __future__ import annotations
 import argparse
@@ -24,6 +34,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_relax.add_argument("--d3", action="store_true")
     p_relax.add_argument("--fix-symmetry", action="store_true")
     p_relax.add_argument("--fmax", type=float, default=0.01)
+    p_relax.add_argument("--supercell", action="store_true",
+                         help="auto-build a supercell if the cell is too "
+                              "small for the model's cutoff (default: "
+                              "refuse with a min_image error, matching "
+                              "relax()'s own default)")
 
     p_md = sub.add_parser("md", help="molecular dynamics")
     p_md.add_argument("structure")
@@ -36,6 +51,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_md.add_argument("--sample-interval", type=int, default=100)
     p_md.add_argument("--seed", type=int, default=None)
     p_md.add_argument("--d3", action="store_true")
+    p_md.add_argument("--supercell", action="store_true",
+                      help="auto-build a supercell if the cell is too "
+                           "small for the model's cutoff (default: refuse "
+                           "with a min_image error, matching md()'s own "
+                           "default)")
 
     p_val = sub.add_parser("validate", help="run reference structures through a model")
     p_val.add_argument("--models", required=True, help="comma-separated")
@@ -55,6 +75,46 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_for_cli(path, model, *, supercell: bool):
+    """Shared `relax`/`md` load step: load(cutoff=..., auto_supercell=
+    supercell), reporting either a clean min_image refusal or (with
+    --supercell) exactly what got built.
+
+    Passing auto_supercell straight through -- rather than always taking
+    load()'s default (True) -- is the fix: the CLI used to call
+    load(args.structure, cutoff=...) with no auto_supercell argument at
+    all, so it silently built a supercell in cases where relax()/md()
+    themselves refuse the identical undersized cell with a clean
+    RunFailure. That made the CLI materially more permissive than the
+    Python API it claims to be a thin wrapper over -- same command, same
+    structure, different outcome depending only on which interface you
+    used.
+
+    Returns (atoms, None) on success, or (None, exit_code) if the caller
+    should return that code immediately (a readable message has already
+    been printed, no traceback).
+    """
+    from .structure import load, CellTooSmallError
+    from .models import get_spec
+    try:
+        atoms = load(path, cutoff=get_spec(model).cutoff,
+                    auto_supercell=supercell)
+    except CellTooSmallError as exc:
+        # Mirror relax()/md()'s own RunFailure report below (`FAILED
+        # guard=... step=...: ...`) so a refusal at load time reads the
+        # same as a refusal from the guard engine itself -- the user
+        # should not have to learn a second failure format for what is,
+        # from their side, the exact same min_image refusal.
+        print(f"FAILED guard=min_image step=0: {exc}")
+        return None, 1
+    if supercell:
+        reps = tuple(atoms.info.get("supercell_reps", (1, 1, 1)))
+        if reps != (1, 1, 1):
+            print(f"supercell built: reps={reps} -> {len(atoms)} atoms "
+                 f"(was {len(atoms) // (reps[0] * reps[1] * reps[2])})")
+    return atoms, None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -72,9 +132,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "relax":
         from .relax import relax
-        from .structure import load
-        from .models import get_spec
-        atoms = load(args.structure, cutoff=get_spec(args.model).cutoff)
+        atoms, code = _load_for_cli(args.structure, args.model,
+                                    supercell=args.supercell)
+        if code is not None:
+            return code
         r = relax(atoms, args.model, fmax=args.fmax, d3=args.d3,
                   fix_symmetry=args.fix_symmetry)
         if not r.ok:
@@ -88,9 +149,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "md":
         from .dynamics import md
-        from .structure import load
-        from .models import get_spec
-        atoms = load(args.structure, cutoff=get_spec(args.model).cutoff)
+        atoms, code = _load_for_cli(args.structure, args.model,
+                                    supercell=args.supercell)
+        if code is not None:
+            return code
         out = md(atoms, args.model, ensemble=args.ensemble, T=args.T, P=args.P,
                  steps=args.steps, warmup_steps=args.warmup_steps,
                  sample_interval=args.sample_interval, seed=args.seed, d3=args.d3)

@@ -42,6 +42,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--set", default="smoke", choices=["test", "smoke", "full"])
     p_val.add_argument("--out", default="scorecard")
     p_val.add_argument("--md-steps", type=int, default=20_000)
+    p_val.add_argument("--seed", type=int, default=None,
+                       help="MD seed for every row (default: the harness's "
+                            "own fixed DEFAULT_SEED, so a scorecard is "
+                            "reproducible); recorded in each row and in each "
+                            "run's provenance.json")
 
     p_sc = sub.add_parser("scorecard", help="merge validation JSONs into a table")
     p_sc.add_argument("jsons", nargs="+")
@@ -101,11 +106,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "validate":
-        from .validation.harness import run_validation, merge_scorecard
+        from .validation.harness import DEFAULT_SEED, run_validation, merge_scorecard
         from pathlib import Path
         models = args.models.split(",")
         reports = run_validation(models, tag=args.set, out_dir=args.out,
-                                 md_steps=args.md_steps)
+                                 md_steps=args.md_steps,
+                                 seed=DEFAULT_SEED if args.seed is None else args.seed)
         print(merge_scorecard(sorted(Path(args.out).glob("*.json")),
                               out_path=Path(args.out) / "scorecard.md"))
         # A model whose package isn't installed, or a reference CIF that

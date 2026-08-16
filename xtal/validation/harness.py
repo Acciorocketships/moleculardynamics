@@ -17,6 +17,14 @@ fixtures (Task 15): the coordination guard counts only metal<->non-metal
 inert to it -- md_kwargs is available for a real caller's own guard
 tuning, not to work around this guard.
 
+Cell comparisons are supercell-aware: load_reference() expands a structure
+to satisfy the requesting model's minimum-image requirement and records the
+repetition in atoms.info["supercell_reps"], and every comparison here
+divides the loaded a, b, c by it before scoring against the DEPOSITED
+single-cell expected_cellpar. Skipping that step reports the expansion
+factor itself as error (mgo loads as 3x3x3 at 12.636 A against a deposited
+4.212 A: 200%).
+
 Because most machines only ever have a subset of those ML potential
 packages installed, validate_structure() catches the ModuleNotFoundError
 from an uninstalled model's get_calculator() call (raised deep inside
@@ -50,22 +58,79 @@ from ..results import Trajectory
 from .references import ReferenceEntry, get_references, load_reference
 
 
-def _cell_err_pct(cellpar, reference) -> float:
-    cp, ref = np.asarray(cellpar, float), np.asarray(reference, float)
-    return float(np.max(np.abs(cp[:3] / ref[:3] - 1.0)) * 100.0)
+#: Default seed for the validation MD. Fixed, not None: md(seed=None) draws
+#: from OS entropy, which made the headline md_cell_err_pct move 42% between
+#: identical invocations (0.4599 vs 0.3248) and produced one observed flaky
+#: test. A scorecard row that cannot be reproduced is not evidence. Callers
+#: who want a different draw pass `seed=` explicitly; either way the value
+#: used is recorded in the row AND in the run's own provenance.json.
+DEFAULT_SEED = 20260815
+
+
+def _cell_err_pct(cellpar, reference, reps=(1, 1, 1)) -> float:
+    """Max |Δlength|/length over a, b, c, in percent.
+
+    `reps` is the supercell repetition that loading actually applied (see
+    structure.ensure_min_image, which records it in
+    atoms.info["supercell_reps"]). The loaded lengths are divided by it
+    before comparison, because `reference` is always the DEPOSITED SINGLE
+    cell. Without this, every reference big enough to need expansion
+    reports its expansion factor as error -- mgo loads as 3x3x3 at 12.636 A
+    against a deposited 4.212 A and scores 200%.
+
+    Angles are handled by _angle_err_deg, not here: a percentage on an
+    angle is meaningless (and supercelling leaves angles untouched).
+    """
+    cp = np.asarray(cellpar, float)[:3] / np.asarray(reps, float)
+    ref = np.asarray(reference, float)[:3]
+    return float(np.max(np.abs(cp / ref - 1.0)) * 100.0)
+
+
+def _angle_err_deg(cellpar, reference) -> float:
+    """Max |Δangle| over alpha, beta, gamma, in ABSOLUTE DEGREES.
+
+    Reported alongside the length error because _cell_err_pct sliced
+    cp[:3] and ignored angles entirely -- a model that holds a, b, c while
+    shearing the cell scored as passing. Degrees rather than percent: a
+    percentage on an angle near 90 says nothing useful about how distorted
+    the cell is, and one near 0 is unbounded. Supercelling never changes an
+    angle, so there is no `reps` correction to make.
+    """
+    cp = np.asarray(cellpar, float)[3:6]
+    ref = np.asarray(reference, float)[3:6]
+    return float(np.max(np.abs(cp - ref)))
+
+
+def _within(err, tolerance):
+    """Explicit pass/fail against a tolerance; None passes through as None
+    (the quantity was never measured, which is not the same as failing).
+
+    ReferenceEntry.tolerance_pct used to be consumed nowhere at all, so
+    spec section 15's "within 3%" was never actually evaluated by the tool
+    that exists to evaluate it -- every scorecard reader had to eyeball the
+    numbers against a threshold the table itself already carried.
+    """
+    return None if err is None else bool(err <= tolerance)
 
 
 def validate_structure(model: str, entry: ReferenceEntry, *,
                        md_steps: int = 20_000, md_kwargs: dict | None = None,
-                       out_dir="scorecard") -> dict:
+                       seed: int = DEFAULT_SEED, out_dir="scorecard") -> dict:
     from ..dynamics import md
     from ..models import get_spec
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    md_kwargs = dict(md_kwargs or {})
+    seed = md_kwargs.pop("seed", seed)
 
     report = {"model": model, "structure": entry.name, "guard": None,
               "relax_converged": None, "relax_cell_err_pct": None,
-              "md_status": None, "md_cell_err_pct": None}
+              "relax_angle_err_deg": None, "relax_within_tolerance": None,
+              "md_status": None, "md_cell_err_pct": None,
+              "md_angle_err_deg": None, "md_within_tolerance": None,
+              "tolerance_pct": entry.tolerance_pct,
+              "tolerance_deg": entry.tolerance_deg,
+              "supercell_reps": None, "seed": seed, "run_dir": None}
 
     def _write(**updates) -> dict:
         report.update(**updates)
@@ -85,7 +150,27 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
         # able to tell them apart.
         return _write(md_status="missing_reference", guard=str(exc))
 
-    reference = entry.expected_cellpar or tuple(atoms.cell.cellpar())
+    # What loading actually applied, so the comparison can divide it back
+    # out (see _cell_err_pct). `reference` is the deposited SINGLE cell:
+    # either the table's own value or -- when the entry has none -- the
+    # cell read from the CIF, itself divided by the same reps so the two
+    # sources mean the same thing.
+    reps = tuple(atoms.info.get("supercell_reps", (1, 1, 1)))
+    report["supercell_reps"] = list(reps)
+    if entry.expected_cellpar is not None:
+        reference = tuple(entry.expected_cellpar)
+    else:
+        loaded = atoms.cell.cellpar()
+        reference = tuple(loaded[:3] / np.asarray(reps, float)) + tuple(loaded[3:])
+
+    def _score(prefix: str, cellpar) -> None:
+        err = _cell_err_pct(cellpar, reference, reps)
+        ang = _angle_err_deg(cellpar, reference)
+        report[f"{prefix}_cell_err_pct"] = err
+        report[f"{prefix}_angle_err_deg"] = ang
+        report[f"{prefix}_within_tolerance"] = bool(
+            _within(err, entry.tolerance_pct)
+            and _within(ang, entry.tolerance_deg))
 
     try:
         r = relax(atoms, model)
@@ -115,14 +200,19 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
         report.update(md_status="failed", guard=r.guard)
     else:
         report["relax_converged"] = r.converged
-        report["relax_cell_err_pct"] = _cell_err_pct(r.cell_parameters, reference)
+        _score("relax", r.cell_parameters)
         out = md(r, model, ensemble="NPT", T=300.0, P=0.0, steps=md_steps,
-                 name=f"val-{model}-{entry.name}", **(md_kwargs or {}))
+                 name=f"val-{model}-{entry.name}", seed=seed, **md_kwargs)
+        # str(), not Path: this goes straight into JSON. Recorded so a row
+        # can be traced to the provenance.json that carries the full
+        # parameter set (same pattern as ExpansionResult.run_dirs).
+        report["run_dir"] = str(getattr(out, "run_dir", None)
+                                and out.run_dir.path)
         if isinstance(out, Trajectory):
             stats = out.lattice_parameters()
             means = [stats[k][0] for k in ("a", "b", "c", "alpha", "beta", "gamma")]
-            report.update(md_status="completed",
-                          md_cell_err_pct=_cell_err_pct(means, reference))
+            report["md_status"] = "completed"
+            _score("md", means)
         else:
             report.update(md_status="failed", guard=out.guard)
 
@@ -130,7 +220,8 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
 
 
 def run_validation(models: list[str], tag: str = "smoke",
-                   out_dir="scorecard", md_steps: int = 20_000) -> list[dict]:
+                   out_dir="scorecard", md_steps: int = 20_000,
+                   seed: int = DEFAULT_SEED) -> list[dict]:
     """Run every (model, structure) pair for `tag`, one JSON each.
 
     Neither an uninstalled model nor a missing reference CIF aborts the
@@ -138,20 +229,44 @@ def run_validation(models: list[str], tag: str = "smoke",
     "unavailable" or "missing_reference" row instead, so every other
     (model, structure) pair still gets a chance to run.
     """
-    return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir)
+    return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir, seed=seed)
             for m in models for e in get_references(tag)]
 
 
 def merge_scorecard(json_paths, out_path=None) -> str:
+    """Merge per-(model, structure) JSONs into one Markdown table.
+
+    Every error column is paired with an explicit PASS/FAIL verdict
+    against that entry's own tolerances (spec section 15: lengths within
+    tolerance_pct, angles within tolerance_deg) -- the tolerances used to
+    sit in the reference table unread, leaving the reader to compare
+    numbers against a threshold by eye. Rows written before those fields
+    existed still render (missing keys read as None -> "-").
+    """
     rows = [json.loads(Path(p).read_text()) for p in json_paths]
     rows.sort(key=lambda r: (r["structure"], r["model"]))
-    lines = ["| structure | model | relax err % | MD status | MD err % | guard |",
-             "|---|---|---|---|---|---|"]
+    lines = ["| structure | model | relax err % | relax dang deg | relax | "
+             "MD status | MD err % | MD dang deg | MD | seed | guard |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
+
+    def fmt(v):
+        if v is None:
+            return "-"
+        return f"{v:.2f}" if isinstance(v, float) else str(v)
+
+    def verdict(v):
+        return "-" if v is None else ("PASS" if v else "FAIL")
+
     for r in rows:
-        fmt = lambda v: "-" if v is None else (f"{v:.2f}" if isinstance(v, float) else str(v))
-        lines.append(f"| {r['structure']} | {r['model']} | "
-                     f"{fmt(r['relax_cell_err_pct'])} | {fmt(r['md_status'])} | "
-                     f"{fmt(r['md_cell_err_pct'])} | {fmt(r['guard'])} |")
+        lines.append(
+            f"| {r['structure']} | {r['model']} | "
+            f"{fmt(r['relax_cell_err_pct'])} | "
+            f"{fmt(r.get('relax_angle_err_deg'))} | "
+            f"{verdict(r.get('relax_within_tolerance'))} | "
+            f"{fmt(r['md_status'])} | {fmt(r['md_cell_err_pct'])} | "
+            f"{fmt(r.get('md_angle_err_deg'))} | "
+            f"{verdict(r.get('md_within_tolerance'))} | "
+            f"{fmt(r.get('seed'))} | {fmt(r['guard'])} |")
     table = "\n".join(lines)
     if out_path:
         Path(out_path).write_text(table + "\n")

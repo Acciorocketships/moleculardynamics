@@ -23,28 +23,45 @@ _DATA = Path(__file__).parent / "data"
 class ReferenceEntry:
     name: str
     source: str                 # "cod" (data/<name>.cif) | "builtin"
+    # ALWAYS the deposited SINGLE cell -- never pre-scaled to match a
+    # supercell. One convention for the whole table: cu_test used to carry
+    # (3.615*3,)*3 to match its own builder's 3x3x3 repeat while every COD
+    # entry carried the unscaled deposited value, two conventions living in
+    # one table (invisible only because cu_test was the sole executable
+    # entry). The harness divides the loaded cell by the supercell
+    # repetition that loading actually applied, so entries here must not
+    # anticipate it.
     expected_cellpar: Optional[tuple] = None   # cross-check where well known
-    tolerance_pct: float = 3.0
+    tolerance_pct: float = 3.0     # on a, b, c (spec section 15: within 3%)
+    # On alpha, beta, gamma. Absolute degrees, not percent: a percentage on
+    # an angle near 90 is meaningless (and near 0 it is unbounded). Spec
+    # section 15 says "every cell parameter within 3%"; 3 degrees is the
+    # angle analogue of that, per-entry overridable like tolerance_pct.
+    tolerance_deg: float = 3.0
     tags: frozenset = frozenset()
     builder: Optional[Callable[[], Atoms]] = None
     notes: str = ""
 
 
 def _build_cu() -> Atoms:
-    # 3x3x3 (not 2x2x2): the conventional FCC cell is a=3.615 A, so a 2x2x2
-    # repeat is only 7.23 A on a side -- smaller than EMT's own min-image
-    # requirement (2*cutoff(5.0) + 0.5 margin = 10.5 A). relax()'s min_image
-    # guard would trip on the very first call, before md() is ever reached,
-    # defeating the point of an end-to-end harness self-test. 3x3x3 gives
-    # 10.845 A, clearing the same 10.5 A threshold with the same margin as
-    # tests/conftest.py's shared `cu` fixture (10.8 A cubic at a=3.6),
-    # confirmed already fast and guard-clean across the rest of this suite.
+    """The DEPOSITED conventional FCC Cu cell (a=3.615 A, 4 atoms).
+
+    Deliberately NOT pre-repeated. Every reference now goes through
+    load_reference()'s own ensure_min_image() call, which expands it to
+    whatever the requesting model's cutoff needs and records the factor in
+    atoms.info["supercell_reps"] so the harness can divide it back out. For
+    EMT (2*5.0 + 0.5 = 10.5 A) that is a (3,3,3) repeat -> 10.845 A, 108
+    atoms: identical to the 3x3x3 this builder used to hardcode, but now
+    the deposited cell and the expansion are separate, visible facts rather
+    than one pre-multiplied number that had to be matched by hand in
+    expected_cellpar.
+    """
     from ase.build import bulk
-    return bulk("Cu", "fcc", a=3.615, cubic=True).repeat((3, 3, 3))
+    return bulk("Cu", "fcc", a=3.615, cubic=True)
 
 
 REFERENCES: list[ReferenceEntry] = [
-    ReferenceEntry("cu_test", "builtin", (3.615 * 3,) * 3 + (90.0,) * 3,
+    ReferenceEntry("cu_test", "builtin", (3.615,) * 3 + (90.0,) * 3,
                    tolerance_pct=3.0, tags=frozenset({"test"}),
                    builder=_build_cu, notes="EMT-compatible harness self-test"),
     ReferenceEntry("mgo", "cod", (4.212, 4.212, 4.212, 90, 90, 90),
@@ -75,10 +92,23 @@ def get_references(tag: str) -> list[ReferenceEntry]:
 
 
 def load_reference(entry: ReferenceEntry, cutoff: float | None = None) -> Atoms:
-    from ..structure import load
+    """Load a reference structure, expanded to satisfy `cutoff`'s minimum-image
+    requirement if one is given.
+
+    Builtins go through the same ensure_min_image() path as CIF entries
+    (which get it inside load()) rather than baking a repeat into their
+    builder, so that every entry -- builtin or COD -- returns the deposited
+    cell scaled by a repetition recorded in atoms.info["supercell_reps"].
+    That single convention is what lets the harness compare against the
+    deposited single-cell expected_cellpar without one entry's numbers
+    meaning something different from another's.
+    """
+    from ..structure import ensure_min_image, load
     if entry.source == "builtin":
         atoms = entry.builder()
         atoms.pbc = True
+        if cutoff is not None:
+            atoms = ensure_min_image(atoms, cutoff)
         return atoms
     cif = _DATA / f"{entry.name}.cif"
     if not cif.exists():

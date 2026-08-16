@@ -122,6 +122,21 @@ def spacegroup_of(atoms: Atoms, symprec: float = 1e-3) -> str:
 
 def ensure_min_image(atoms: Atoms, cutoff: float, *, margin: float = 0.5,
                      auto: bool = True) -> Atoms:
+    """Grow `atoms` to the smallest supercell satisfying the minimum-image
+    criterion, or (auto=False) raise CellTooSmallError describing what
+    would be needed.
+
+    When a supercell IS built, the repetition is recorded in
+    `atoms.info["supercell_reps"]`. That is not bookkeeping for its own
+    sake: anything comparing the loaded cell against a deposited
+    experimental cell has to divide by it first, or it reports the
+    supercell's own multiple of the lattice constant as error. The
+    validation harness did exactly that -- every COD entry would have
+    scored ~200% cell error (mgo loads as 3x3x3, 12.636 A, against a
+    deposited 4.212 A) -- and nothing recorded the factor needed to undo
+    it. Entries that need no expansion carry no key; read it as
+    `atoms.info.get("supercell_reps", (1, 1, 1))`.
+    """
     need = 2.0 * cutoff + margin
     widths = perpendicular_widths(atoms.cell[:])
     if widths.min() >= need:
@@ -133,7 +148,12 @@ def ensure_min_image(atoms: Atoms, cutoff: float, *, margin: float = 0.5,
             f"(2x cutoff {cutoff} + {margin}); need supercell {reps}")
     warnings.warn(f"auto-building {reps} supercell to satisfy min-image "
                   f"(widths {np.round(widths, 2)} Å, need {need:.2f} Å)")
-    return make_supercell(atoms, reps)
+    out = make_supercell(atoms, reps)
+    prior = tuple(atoms.info.get("supercell_reps", (1, 1, 1)))
+    # Compose rather than overwrite: a caller may legitimately expand twice
+    # (load() with a cutoff, then a further explicit expansion).
+    out.info["supercell_reps"] = tuple(p * r for p, r in zip(prior, reps))
+    return out
 
 
 def _check_hydrogens(atoms: Atoms) -> None:

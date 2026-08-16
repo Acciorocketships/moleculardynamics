@@ -190,3 +190,141 @@ def test_merge_scorecard_renders_missing_reference_row_without_crashing(tmp_path
     assert "urea" in table
     assert "missing_reference" in table
     assert (tmp_path / "scorecard.md").exists()
+
+
+# -- CRITICAL 2: the comparison must be supercell-aware ---------------------
+#
+# validate_structure() loads the reference with the model's cutoff, which
+# auto-supercells undersized cells, and then compared the resulting a,b,c
+# directly against entry.expected_cellpar -- the deposited SINGLE-cell
+# value. Every COD entry would have reported ~200% error (mgo loads as a
+# 3x3x3 supercell, 12.636 A, against a deposited 4.212 A). The tell was
+# inside references.py itself: cu_test's reference was hand-scaled by 3 to
+# match its own 3x3x3 builtin while every COD entry carried the unscaled
+# deposited value -- two conventions in one table, invisible only because
+# cu_test was the sole executable entry.
+def test_cell_err_pct_known_values():
+    """The unit test whose absence let this ship: a hand-computed
+    (cellpar, reference) pair with the answer written out."""
+    from xtal.validation.harness import _cell_err_pct
+    # 2% long on a, 1% short on b, exact on c -> max |err| = 2%.
+    cellpar = (4.08, 3.96, 5.00, 90.0, 90.0, 90.0)
+    reference = (4.00, 4.00, 5.00, 90.0, 90.0, 90.0)
+    assert _cell_err_pct(cellpar, reference) == pytest.approx(2.0)
+    # exact match -> 0
+    assert _cell_err_pct(reference, reference) == pytest.approx(0.0)
+    # a 3x3x3 supercell of an exact match is an exact match, not 200% error
+    super_cp = (12.0, 12.0, 15.0, 90.0, 90.0, 90.0)
+    assert _cell_err_pct(super_cp, reference) == pytest.approx(200.0)
+    assert _cell_err_pct(super_cp, reference, reps=(3, 3, 3)) == pytest.approx(0.0)
+    # anisotropic reps are divided per axis
+    assert _cell_err_pct((8.0, 4.0, 5.0, 90, 90, 90), reference,
+                         reps=(2, 1, 1)) == pytest.approx(0.0)
+
+
+def test_angle_err_deg_known_values():
+    """_cell_err_pct sliced cp[:3] and ignored angles entirely, so a model
+    that keeps a,b,c while distorting the angles scored as passing.
+    Reported in absolute degrees: a percentage on an angle near 90 is
+    meaningless, and supercelling never changes an angle."""
+    from xtal.validation.harness import _angle_err_deg
+    reference = (4.0, 4.0, 5.0, 90.0, 90.0, 120.0)
+    assert _angle_err_deg((4.0, 4.0, 5.0, 90.0, 90.0, 120.0),
+                          reference) == pytest.approx(0.0)
+    assert _angle_err_deg((4.0, 4.0, 5.0, 92.5, 90.0, 118.0),
+                          reference) == pytest.approx(2.5)
+
+
+def test_load_reference_records_supercell_reps_applied():
+    """The harness can only correct for the supercell if loading reports
+    what it applied."""
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    single = load_reference(entry)
+    assert single.info.get("supercell_reps", (1, 1, 1)) == (1, 1, 1)
+    assert len(single) == 4                      # the deposited conventional cell
+    expanded = load_reference(entry, cutoff=5.0)  # EMT: needs 10.5 A
+    assert expanded.info["supercell_reps"] == (3, 3, 3)
+    assert len(expanded) == 4 * 27
+
+
+def test_reference_cellpars_are_all_single_cell_values():
+    """One convention for the whole table: every expected_cellpar is the
+    DEPOSITED single cell. cu_test used to carry (3.615*3,)*3 to match its
+    own builtin's 3x3x3 repeat."""
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    assert entry.expected_cellpar[:3] == pytest.approx((3.615,) * 3)
+
+
+def test_supercelled_load_compares_correctly_against_single_cell_reference(tmp_path):
+    """End to end: emt + cu_test loads as a 3x3x3 supercell (10.845 A)
+    against a deposited 3.615 A reference. Before the fix this reported
+    200% error for every COD entry."""
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure(
+        "emt", entry, md_steps=200, out_dir=tmp_path / "scorecard",
+        md_kwargs=dict(warmup_steps=50, sample_interval=50))
+    assert report["relax_cell_err_pct"] < 5.0, report["relax_cell_err_pct"]
+    assert report["relax_angle_err_deg"] < 1.0
+    assert report["supercell_reps"] == [3, 3, 3]
+
+
+def test_report_carries_explicit_pass_fail_against_its_own_tolerance(tmp_path):
+    """ReferenceEntry.tolerance_pct was never consumed anywhere in the
+    harness, so spec section 15's "within 3%" was never actually evaluated
+    by the tool that exists to evaluate it."""
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure(
+        "emt", entry, md_steps=200, out_dir=tmp_path / "scorecard",
+        md_kwargs=dict(warmup_steps=50, sample_interval=50))
+    assert report["tolerance_pct"] == entry.tolerance_pct
+    assert report["tolerance_deg"] == entry.tolerance_deg
+    assert report["relax_within_tolerance"] is True
+    assert report["md_within_tolerance"] in (True, False)
+    table = merge_scorecard([tmp_path / "scorecard" / "emt__cu_test.json"])
+    assert "PASS" in table or "FAIL" in table
+
+
+def test_tolerance_verdict_is_false_when_the_error_exceeds_tolerance():
+    from xtal.validation.harness import _within
+    assert _within(2.9, 3.0) is True
+    assert _within(3.1, 3.0) is False
+    assert _within(None, 3.0) is None
+
+
+# -- L2: validation runs must be seeded and traceable ----------------------
+def test_validation_md_is_seeded_and_reproducible(tmp_path):
+    """harness.md() was called with no seed, so it drew from OS entropy:
+    the headline md_cell_err_pct moved 42% between identical invocations
+    (0.4599 vs 0.3248) and produced one observed flaky test."""
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    kwargs = dict(md_steps=200, md_kwargs=dict(warmup_steps=50, sample_interval=50))
+    a = validate_structure("emt", entry, out_dir=tmp_path / "a", **kwargs)
+    b = validate_structure("emt", entry, out_dir=tmp_path / "b", **kwargs)
+    assert a["md_cell_err_pct"] == b["md_cell_err_pct"]
+    assert a["seed"] == b["seed"]
+
+
+def test_scorecard_records_seed_and_run_dir(tmp_path):
+    """Nothing tied a scorecard row to the provenance record that DOES
+    carry the seed. thermal_expansion already does this correctly via
+    ExpansionResult.run_dirs."""
+    import json as _json
+    from pathlib import Path as _Path
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure(
+        "emt", entry, md_steps=200, out_dir=tmp_path / "scorecard",
+        md_kwargs=dict(warmup_steps=50, sample_interval=50))
+    on_disk = _json.loads(
+        (tmp_path / "scorecard" / "emt__cu_test.json").read_text())
+    assert on_disk["seed"] is not None
+    assert on_disk["run_dir"]
+    prov = _json.loads((_Path(on_disk["run_dir"]) / "provenance.json").read_text())
+    assert prov["seed"] == on_disk["seed"]
+
+
+def test_explicit_seed_overrides_the_default(tmp_path):
+    entry = next(e for e in REFERENCES if e.name == "cu_test")
+    report = validate_structure(
+        "emt", entry, md_steps=200, seed=4242, out_dir=tmp_path / "scorecard",
+        md_kwargs=dict(warmup_steps=50, sample_interval=50))
+    assert report["seed"] == 4242

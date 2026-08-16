@@ -14,6 +14,14 @@ class DispersionError(ValueError):
     """Refusing to stack D3 on a model whose training already includes dispersion."""
 
 
+#: What a model's `checkpoint` says when the factory pins nothing and takes
+#: whatever weights the installed package defaults to. Spec section 6 wants
+#: a checkpoint identifier in provenance; this is the honest answer for a
+#: factory that does not choose one, and it flags the gap rather than
+#: inventing a version string the code never asked for.
+UNPINNED = "package default (unpinned)"
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     name: str
@@ -22,6 +30,26 @@ class ModelSpec:
     requires: str          # importable module that must exist
     make: Callable         # make(device: str, dtype: str) -> ase Calculator
     distribution: str = ""  # PyPI distribution name; defaults to requires if empty
+    # Checkpoint identifier for provenance (spec section 6). Either the
+    # exact identifier this spec's factory requests, or UNPINNED when it
+    # asks for nothing and inherits the package's default weights.
+    checkpoint: str = UNPINNED
+    # Whether `make` actually THREADS the requested dtype into the
+    # calculator. Three of the four MLIP factories below accept the
+    # parameter and drop it, so recording the request as if it were the
+    # effective precision put a falsehood in provenance (a CHGNet run
+    # recorded "float64" whatever it really ran in). results.Provenance
+    # reads this to record the effective value instead. Anti-drift check:
+    # tests/test_models.py::test_dtype_declaration_matches_what_the_
+    # factory_actually_does.
+    honors_dtype: bool = False
+
+
+#: mace-mp's checkpoint, referenced by both the factory and its ModelSpec so
+#: the recorded identifier cannot drift from the weights actually loaded.
+#: It used to be a bare model="medium" literal inside the factory, recorded
+#: nowhere.
+MACE_MP_CHECKPOINT = "medium"
 
 
 def _make_emt(device: str, dtype: str):
@@ -31,7 +59,7 @@ def _make_emt(device: str, dtype: str):
 
 def _make_mace_mp(device: str, dtype: str):
     from mace.calculators import mace_mp
-    return mace_mp(model="medium", device=device, default_dtype=dtype)
+    return mace_mp(model=MACE_MP_CHECKPOINT, device=device, default_dtype=dtype)
 
 
 def _make_chgnet(device: str, dtype: str):
@@ -58,8 +86,17 @@ def register(spec: ModelSpec) -> None:
 
 
 for _spec in (
-    ModelSpec("emt", 5.0, "none", "ase", _make_emt, distribution="ase"),
-    ModelSpec("mace-mp", 6.0, "none", "mace", _make_mace_mp, distribution="mace-torch"),
+    # honors_dtype is a statement about each factory above, checked against
+    # the factory source by test_dtype_declaration_matches_what_the_factory_
+    # actually_does. Only mace_mp takes a precision argument
+    # (default_dtype); CHGNetCalculator, ORBCalculator and
+    # MatterSimCalculator are constructed with device only. EMT is an
+    # analytic numpy potential with no precision knob at all.
+    ModelSpec("emt", 5.0, "none", "ase", _make_emt, distribution="ase",
+              checkpoint="n/a (analytic potential)"),
+    ModelSpec("mace-mp", 6.0, "none", "mace", _make_mace_mp,
+              distribution="mace-torch", checkpoint=MACE_MP_CHECKPOINT,
+              honors_dtype=True),
     ModelSpec("chgnet", 6.0, "none", "chgnet", _make_chgnet, distribution="chgnet"),
     ModelSpec("orb-v3", 6.0, "none", "orb_models", _make_orb, distribution="orb-models"),
     ModelSpec("mattersim", 5.0, "none", "mattersim", _make_mattersim, distribution="mattersim"),

@@ -214,3 +214,30 @@ def test_provenance_write_with_tuple_keys(cu, tmp_path):
     with open(prov_file) as f:
         loaded = json.load(f)
     assert "pair_cutoffs" in loaded["params"]
+
+
+def test_provenance_dtype_is_truthful_about_which_models_honor_it(cu):
+    """L3: a CHGNet run recorded "dtype": "float64" although the factory
+    drops the parameter entirely -- a provenance record stating something
+    that was never true of the run it describes."""
+    honored = Provenance.collect(cu, model="mace-mp", params={}, seed=0,
+                                 device="cpu", dtype="float32").to_dict()
+    assert honored["dtype_requested"] == "float32"
+    assert honored["dtype"] == "float32"
+
+    ignored = Provenance.collect(cu, model="chgnet", params={}, seed=0,
+                                 device="cpu", dtype="float64").to_dict()
+    assert ignored["dtype_requested"] == "float64"
+    assert ignored["dtype"] != "float64"
+    assert "not controlled" in ignored["dtype"]
+
+
+def test_provenance_records_the_checkpoint_identifier(cu):
+    """Spec section 6 requires it; mace-mp's was hardcoded inside the
+    factory as model="medium" and never recorded."""
+    d = Provenance.collect(cu, model="mace-mp", params={}, seed=0,
+                           device="cpu", dtype="float64").to_dict()
+    assert d["checkpoint"] == "medium"
+    e = Provenance.collect(cu, model="emt", params={}, seed=0, device="cpu",
+                           dtype="float64").to_dict()
+    assert e["checkpoint"]

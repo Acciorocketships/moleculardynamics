@@ -62,3 +62,40 @@ def test_d3_check_runs_before_make():
                        distribution="ase"))
     with pytest.raises(DispersionError):
         get_calculator("fake-fails-on-make", d3=True)
+
+
+# -- L3: provenance recorded a dtype three of four MLIP factories ignore ----
+#
+# results.py wrote "dtype": dtype unconditionally, so a CHGNet run recorded
+# "float64" regardless of the precision actually used -- provenance stating
+# a falsehood. Only mace-mp threads the parameter through; chgnet, orb-v3
+# and mattersim accept it and drop it on the floor.
+def test_model_specs_declare_whether_they_honor_dtype():
+    assert get_spec("mace-mp").honors_dtype is True
+    for name in ("emt", "chgnet", "orb-v3", "mattersim"):
+        assert get_spec(name).honors_dtype is False, name
+
+
+def test_dtype_declaration_matches_what_the_factory_actually_does():
+    """Anti-drift: the declaration is only useful if it tracks the code.
+    A factory that claims to honor dtype must mention it somewhere in its
+    body; one that claims not to must not (accepting the parameter in the
+    signature and ignoring it is exactly the situation being recorded)."""
+    import inspect
+    for name in ("emt", "mace-mp", "chgnet", "orb-v3", "mattersim"):
+        spec = get_spec(name)
+        src = inspect.getsource(spec.make)
+        body = src.split("\n", 1)[1]          # drop the def line (signature)
+        uses = "dtype" in body
+        assert uses == spec.honors_dtype, (
+            f"{name}: honors_dtype={spec.honors_dtype} but factory body "
+            f"{'uses' if uses else 'never mentions'} dtype")
+
+
+def test_every_model_records_a_checkpoint_identifier():
+    """Spec section 6 requires the registry to record a checkpoint
+    identifier for provenance. mace-mp's was hardcoded as model="medium"
+    inside the factory and recorded nowhere."""
+    for name in MODELS:
+        assert get_spec(name).checkpoint, name
+    assert get_spec("mace-mp").checkpoint == "medium"

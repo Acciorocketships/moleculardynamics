@@ -15,7 +15,7 @@ from pathlib import Path
 import ase.io
 import numpy as np
 from ase import Atoms
-from .models import model_version
+from .models import get_spec, model_version
 
 _VERSIONED = ("ase", "numpy", "spglib", "pymatgen", "torch")
 
@@ -87,16 +87,30 @@ class Provenance:
                 versions[pkg] = importlib.metadata.version(pkg)
             except importlib.metadata.PackageNotFoundError:
                 pass
+        spec = get_spec(model)
         return cls(data={
             "input_hash": _structure_hash(atoms),
             "formula": str(atoms.symbols),
             "natoms": len(atoms),
             "model": model,
             "model_version": model_version(model),
+            # Spec section 6 requires the checkpoint identifier in
+            # provenance. mace-mp's was hardcoded as model="medium" inside
+            # its factory and recorded nowhere; models with no pinned
+            # checkpoint say so explicitly (models.UNPINNED) rather than
+            # leaving the field blank or inventing one.
+            "checkpoint": spec.checkpoint,
             "params": _coerce_params(params),
             "seed": seed,
             "device": device,
-            "dtype": dtype,
+            # What was ASKED FOR vs what the model actually applies. Only
+            # mace-mp threads dtype into its calculator; chgnet, orb-v3 and
+            # mattersim accept the parameter and drop it, so echoing the
+            # request into "dtype" recorded a precision that was never
+            # true of the run (a CHGNet run claimed "float64" regardless).
+            "dtype_requested": dtype,
+            "dtype": dtype if spec.honors_dtype else
+                     f"not controlled by model {model!r} (requested {dtype})",
             "versions": versions,
             "xtal_commit": _git_commit(),
             "python": sys.version.split()[0],

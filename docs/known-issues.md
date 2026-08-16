@@ -1,0 +1,76 @@
+# Known issues
+
+Findings raised during development and deliberately deferred. Every one was
+verified by measurement, not speculation. Nothing here blocks ordinary use of
+the Python API; read §1 before quoting any number from this tool.
+
+Last updated 2026-08-16, after the whole-branch review.
+
+## 1. Read this before trusting a number
+
+**Nothing has been validated against experiment, and no ML potential has ever
+run through this code.** All 195 tests use ASE's built-in EMT calculator or
+synthetic data. The four MLIP factories (`mace-mp`, `chgnet`, `orb-v3`,
+`mattersim`) have never been executed even once. No reference CIFs are curated,
+so `xtal validate --set smoke` reports `missing_reference` for every entry.
+
+**Thermal expansion α uncertainties are understated by roughly 3×.** For a cubic
+crystal α_a = α_b = α_c exactly by symmetry; three of four test runs violated
+that at χ²_red ≈ 9–13. `block_average` is well calibrated per-run (measured
+scatter/reported = 1.10× over 8 independent NPT runs), so the understatement
+enters at the fit stage — most likely because `thermal_expansion` chains each
+temperature from the previous one's final frame, making the per-temperature
+means serially correlated while `fit_alpha`'s weighted least squares assumes
+independence. Inflate the quoted α errors, or run each temperature
+independently from the same relaxed structure.
+
+**Reported temperature reads ~1/N low** (0.9% at 108 atoms) because the degrees
+of freedom count doesn't subtract the constrained centre of mass. Don't read a
+small thermostat offset as a problem.
+
+**`± nan` means "fewer than 8 production samples", not "zero uncertainty".**
+
+**Energies are not comparable across models.** Different MLIPs have different
+absolute references. Nothing in the code enforces this.
+
+## 2. Deferred — worth doing before heavy use
+
+| Area | Issue |
+|---|---|
+| `analysis/lattice.py` | Docstring claims the plateau branch protects lengths 32–63; it is structurally unreachable there (only one level clears the 32-block floor), so the conservative fallback always runs. The number is fine — mean 1.09×, max 1.60× on white noise — but the stated mechanism is wrong. |
+| `relax.py` | Silently discards `engine.warnings`. Wiring `check_scalars` in made the warn-only `skew` guard reachable, but `relax()` has no run directory and `RunResult` has no warnings field, so a skewed cell produces no signal at all. |
+| `validation/harness.py` | `_cell_err_pct` reports angle deviation now, but a model 40% off in volume trips `volume_drift` during relax and the harness stops quantifying it — the worst models score as `failed` rather than "wrong by X%". |
+| `validation/harness.py:209` | Stores the string `"None"` rather than JSON `null` for a `RunFailure` without a run directory. |
+| `dynamics.py` | `md()` re-wraps positions at entry, so a chained restart loses unwrapping across the seam. Matters for cross-segment MSD — which sub-project 4 (transport) is specified to consume. |
+| `dynamics.py` | An entry-check `RunFailure` has `run_dir=None` while the README says a run directory is always created. |
+| `dynamics.py` | A walltime stop before the first sampled frame gives `n_frames == 0`; `last_atoms()` then raises `IndexError` and `density()`/`export()` fail. A walltime stop during warmup returns `(nan, nan)` while `summary` says `completed`. |
+| `structure.py` | `ensure_min_image` returns the input object when the cell is already large enough but a fresh object otherwise — aliasing inconsistency for direct callers. |
+| `guards.py` | `_mode` treats any unrecognised mode string as `fail`. Fails safe, but silently ignores the caller's intent. |
+| `guards.py` | `_ref_coord` is keyed by index into the reference structure and compared against indices in the current one; unreachable at fixed composition, but the `current is None` branch exists precisely because composition can change. |
+| `models.py` | No test validates the `requires`/`distribution` strings against real package names. All five are correct today; a future typo would go undetected. |
+| tests | `tests/test_models.py` registers three fake models into the global `MODELS` dict without teardown, leaking them for the rest of the session. Survives only on alphabetical file ordering. |
+| tests | Harness tests create `runs/` directories in the working directory rather than a tmp path. |
+| `dynamics.py` | `_npt_user_view` recomputes energy/forces/stress each logged step, relying on the calculator's result cache. Free with EMT; measure before the first real MLIP run — a cache miss would be a 2–4× slowdown on runs already expected to take hours. |
+| `ase.md.npt.NPT` | Deprecated upstream; emits a `FutureWarning` on every NPT run, which is the default ensemble. |
+
+## 3. Accepted limitations
+
+- **The coordination guard is inert on pure-metal systems.** It counts only
+  metal↔non-metal neighbours, because counting metal–metal contacts made it fire
+  on ~64% of ordinary thermal steps in close-packed metals and reported cuprite
+  copper as 14-coordinate instead of 2. Real structural destruction in an
+  all-metal system is still caught by `close_contact`. Documented in
+  `guards.py`.
+- **`relax()` writes nothing to disk** — no run directory, no `provenance.json`.
+  It returns a `Provenance` object you can inspect or `.write(path)` yourself.
+- **The energy-jump guard is unarmed during relaxation.** An optimiser's energy
+  changes monotonically by design; measured false trips on ordinary starts
+  (+10% strain exceeded 0.05 eV/atom on 2 of 9 checks). The NaN/inf half stays
+  armed everywhere.
+- **`relax()` refuses an input whose cell is more than ~33% off in volume**
+  (the 0.25 `volume_drift` threshold, measured against the input cell). Correct
+  for experimental structures; CSP candidates generated far from equilibrium
+  will need a loosened `guard_config`.
+- **`com_speed` in `scalars.csv` is in ASE-native velocity units**, not Å/fs —
+  the one column not in the project's user-facing unit system. It matches the
+  guard threshold it is compared against, which is the constraint that matters.

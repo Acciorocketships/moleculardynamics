@@ -1,8 +1,10 @@
+import json
 from pathlib import Path
 import numpy as np
 import pytest
 import ase.io
 from ase import Atoms
+from ase.build import bulk
 from ase.calculators.calculator import Calculator, all_changes
 from ase.constraints import FixAtoms, FixCom
 import xtal.dynamics as dynamics_mod
@@ -434,3 +436,114 @@ def test_user_constraint_survives_md_call(cu):
     fixed = [c for c in t.last_atoms().constraints if isinstance(c, FixAtoms)]
     assert len(fixed) == 1
     assert list(fixed[0].index) == [0, 1, 2]
+
+
+# -- IMPORTANT 4: md() must not silently resize an undersized cell ----------
+#
+# md() called ensure_min_image(atoms, spec.cutoff) with the default
+# auto=True, which is precisely the behaviour an earlier review judged
+# Critical and had reverted from relax(). A user passing 32 atoms at 7.20 A
+# got relax() refusing with min_image while md() returned ok=True with
+# provenance natoms=256, formula=Cu256, a reported a=14.400 A and an energy
+# on an 8x basis. relax()'s own docstring argues at length why that is
+# wrong (energy is extensive: a silent supercell silently changes every
+# extensive quantity in the result); md() is now consistent with it.
+def test_md_refuses_undersized_cell_instead_of_silently_supercelling(cu, tmp_path,
+                                                                    monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    small = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))  # 32 atoms, 7.2 A
+    assert len(small) == 32
+    out = md(small, "emt", ensemble="NVT", T=300.0, steps=10, warmup_steps=0,
+             sample_interval=10, seed=1)
+    assert not out.ok, "md() must not silently resize an undersized cell"
+    assert out.guard == "min_image"
+    assert len(out.atoms) == 32, "the returned structure is the one passed in"
+    prov = out.provenance.to_dict()
+    assert prov["natoms"] == 32 and prov["formula"] == "Cu32"
+    # The message has to tell the user how to fix it themselves.
+    assert "supercell" in out.message.lower()
+
+
+def test_md_accepts_an_explicitly_supercelled_cell(cu, tmp_path, monkeypatch):
+    """The other half of the contract: resizing is the caller's to do, and
+    once they have done it md() runs normally."""
+    monkeypatch.chdir(tmp_path)
+    from xtal.structure import make_supercell
+    small = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    out = md(make_supercell(small, (2, 2, 2)), "emt", ensemble="NVT", T=300.0,
+             steps=10, warmup_steps=0, sample_interval=10, seed=1)
+    assert out.ok, getattr(out, "message", "")
+
+
+# -- CRITICAL 3: provenance must distinguish a guarded run from an ----------
+# unguarded one.
+def test_provenance_records_effective_guard_configuration(cu, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = relax(cu, "emt")
+    armed = md(r, "emt", ensemble="NVT", T=300.0, steps=20, warmup_steps=0,
+               sample_interval=20, seed=1, name="armed")
+    disarmed_cfg = GuardConfig(modes={g: "off" for g in (
+        "volume_drift", "close_contact", "energy", "force", "com_drift",
+        "min_image", "skew", "coordination")})
+    disarmed = md(r, "emt", ensemble="NVT", T=300.0, steps=20, warmup_steps=0,
+                  sample_interval=20, seed=1, guard_config=disarmed_cfg,
+                  name="disarmed")
+    assert armed.ok and disarmed.ok
+    a_prov, d_prov = armed.provenance, disarmed.provenance
+    assert a_prov["params"]["guard_config"] != d_prov["params"]["guard_config"], \
+        "two runs differing only in guard configuration must not be byte-identical"
+    a_modes = a_prov["params"]["guard_config"]["modes"]
+    d_modes = d_prov["params"]["guard_config"]["modes"]
+    assert a_modes["volume_drift"] == "fail" and a_modes["skew"] == "warn"
+    assert all(m == "off" for m in d_modes.values())
+    # thresholds, not just modes -- a reader must be able to tell what the
+    # armed guards were armed AT.
+    assert a_prov["params"]["guard_config"]["thresholds"]["volume_drift"] == 0.25
+
+
+def test_provenance_records_actual_thresholds_used(cu, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = GuardConfig(volume_drift=0.99, force_max=123.0,
+                      coordination_persistence=7)
+    out = md(relax(cu, "emt"), "emt", ensemble="NVT", T=300.0, steps=20,
+             warmup_steps=0, sample_interval=20, seed=1, guard_config=cfg)
+    th = out.provenance["params"]["guard_config"]["thresholds"]
+    assert th["volume_drift"] == 0.99
+    assert th["force_max"] == 123.0
+    assert th["coordination_persistence"] == 7
+    json.dumps(out.provenance)   # must stay json.dumps-able
+
+
+def test_provenance_records_physics_changing_md_parameters(cu, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = relax(cu, "emt")
+    a = md(r, "emt", ensemble="NVE", T=300.0, steps=20, warmup_steps=0,
+           sample_interval=20, seed=1, name="withvel")
+    v = np.zeros((len(r.atoms), 3))
+    v[:, 0] = 1e-4
+    start = r.atoms.copy()
+    start.set_velocities(v)
+    b = md(start, "emt", ensemble="NVE", T=300.0, steps=20, warmup_steps=0,
+           sample_interval=20, seed=1, init_velocities=False,
+           save_velocities=False, max_walltime=600.0, name="novel")
+    assert a.ok and b.ok
+    for key in ("init_velocities", "save_velocities", "max_walltime"):
+        assert key in a.provenance["params"], key
+    assert a.provenance["params"]["init_velocities"] is True
+    assert b.provenance["params"]["init_velocities"] is False
+    assert b.provenance["params"]["save_velocities"] is False
+    assert b.provenance["params"]["max_walltime"] == 600.0
+    assert a.provenance["params"]["max_walltime"] is None
+
+
+def test_relax_provenance_records_guard_configuration(cu):
+    from xtal.relax import relax as _relax
+    a = _relax(cu, "emt", steps=1)
+    b = _relax(cu, "emt", steps=1,
+               guard_config=GuardConfig(modes={"volume_drift": "off"}))
+    pa = a.provenance.to_dict()["params"]
+    pb = b.provenance.to_dict()["params"]
+    assert pa["guard_config"] != pb["guard_config"]
+    assert pa["guard_config"]["modes"]["volume_drift"] == "fail"
+    assert pb["guard_config"]["modes"]["volume_drift"] == "off"
+    assert pa["guard_interval"] == 10

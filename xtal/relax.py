@@ -6,7 +6,7 @@ from ase.filters import FrechetCellFilter
 from ase.optimize import FIRE
 from .guards import GuardConfig, GuardEngine
 from .models import get_calculator, get_spec
-from .results import Provenance, RunFailure, RunResult
+from .results import Provenance, RunFailure, RunResult, guard_scalar_row
 from .structure import spacegroup_of, standard_cell, without_fixcom
 from .units import to_ase_pressure, to_gpa
 
@@ -56,6 +56,19 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     where it's explicit and provenance-visible) or call
     `structure.make_supercell(atoms, reps)` yourself before calling relax()
     -- relax() detects undersized cells, it does not repair them.
+
+    Guards (spec section 9) run every `guard_interval` optimizer steps and
+    once more, unconditionally, on the final geometry. Active here:
+    min_image, close_contact, force and coordination (geometry, via
+    GuardEngine.check_frame) plus volume_drift, com_drift, skew and the
+    NaN/inf energy check (scalars, via check_scalars). The volume
+    reference is the volume of the structure relax() was handed. The only
+    guard NOT armed is the per-step energy-JUMP check: an optimizer's
+    energy changes monotonically and by design, and arming it rejects
+    correct relaxations (see GuardEngine._energy_jump_armed for the
+    measured rates). com_drift is armed but structurally inert -- an
+    optimizer has no physical velocities, so relax() reports com_speed as
+    exactly 0.0.
     """
     cfg = guard_config or GuardConfig()
     atoms = standard_cell(as_atoms(x))
@@ -69,7 +82,13 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     provenance = Provenance.collect(
         atoms, model=model,
         params={"op": "relax", "fmax": fmax, "steps": steps, "cell": cell,
-                "fix_symmetry": fix_symmetry, "pressure": pressure, "d3": d3},
+                "fix_symmetry": fix_symmetry, "pressure": pressure, "d3": d3,
+                # Which guards were armed, at what thresholds, and how
+                # often they ran. Without these a fully guarded relaxation
+                # and a completely unguarded one produce byte-identical
+                # provenance (review CRITICAL 3).
+                "guard_config": cfg.to_provenance(),
+                "guard_interval": guard_interval},
         seed=None, device=device, dtype=dtype)
     sg_before = spacegroup_of(atoms)
     atoms.calc = get_calculator(model, device=device, dtype=dtype, d3=d3)
@@ -86,6 +105,26 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     # already ran above to actually attach the calculator to atoms.
     engine = GuardEngine(cfg, cutoff=get_spec(model).cutoff,
                          temperature_K=0.0, atoms0=atoms)
+    # Arms the volume-drift guard against the structure the caller handed
+    # us. Without this GuardEngine._v0 stays None and volume_drift can
+    # never fire -- and a cell blowing up is spec section 9's canonical
+    # uMLIP instability, the one failure mode NONE of the geometry checks
+    # in check_frame can see (min_image, close_contact, force and
+    # coordination all detect a cell getting SMALLER or atoms colliding).
+    # A model whose energy minimum sits at twice the true volume otherwise
+    # relaxes there smoothly and returns converged=True with max|F| = 0,
+    # stress ~ 0 and an unchanged space group (an isotropic expansion
+    # breaks no symmetry) -- a result with nothing visibly wrong with it
+    # and every extensive quantity off by 2x. The energy-JUMP guard is
+    # deliberately NOT armed here; see GuardEngine._energy_jump_armed for
+    # the measured false-trip rates that decided it.
+    engine.set_volume_reference(atoms.get_volume())
+
+    def _scalars(step: int):
+        # com_speed=0.0: an optimizer has no physical velocities, so there
+        # is no COM drift to measure (FIRE's internal velocity is a search
+        # heuristic in generalized coordinates, never stored on `atoms`).
+        return guard_scalar_row(atoms, com_speed=0.0)
 
     def _check():
         if opt.nsteps % guard_interval == 0:
@@ -94,7 +133,9 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
             # stress as a combined generalized-coordinate vector), not a
             # structure; perpendicular widths, contact distances, and
             # coordination all need genuine positions/cell.
-            trip = engine.check_frame(opt.nsteps, atoms)
+            trip = engine.check_scalars(opt.nsteps, _scalars(opt.nsteps))
+            if trip is None:
+                trip = engine.check_frame(opt.nsteps, atoms)
             if trip is not None:
                 raise _GuardStop(trip)
 
@@ -116,7 +157,17 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
     # be checked, unconditionally, regardless of the interval -- see
     # GuardEngine.check_final's docstring for why that requires bypassing
     # the coordination guard's normal persistence requirement.
-    final_trip = engine.check_final(opt.nsteps, atoms)
+    #
+    # check_scalars is included in that mandatory final pass for exactly
+    # the same reason: a relaxation that converges in fewer than
+    # guard_interval steps (or starts already blown up and converges at
+    # step 0) would otherwise have had its volume compared against the
+    # reference only at nsteps=0, where V/V0 == 1 by construction and the
+    # volume guard is trivially satisfied. Scalars first, then geometry --
+    # the same order _Logger.__call__ uses in dynamics.py.
+    final_trip = engine.check_scalars(opt.nsteps, _scalars(opt.nsteps))
+    if final_trip is None:
+        final_trip = engine.check_final(opt.nsteps, atoms)
     if final_trip is not None:
         return RunFailure(guard=final_trip.guard, step=final_trip.step,
                           message=final_trip.message, atoms=atoms.copy(),

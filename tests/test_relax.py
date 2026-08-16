@@ -46,6 +46,173 @@ class _ConstantForceCalculator(Calculator):
         self.results = {"energy": 0.0, "forces": forces, "stress": np.zeros(6)}
 
 
+class _VolumeMinimumCalculator(Calculator):
+    """Smooth, finite, perfectly well-behaved potential whose energy minimum
+    sits at a chosen volume `v_target` -- the canonical uMLIP failure mode
+    (spec section 9: "cell collapse/explosion") reduced to its essentials.
+
+    E(V) = 0.5 k (V - V_target)^2, atomic forces identically zero, stress
+    purely hydrostatic. Because sigma_ij = (1/V) dE/deps_ij and
+    dV/deps_ii = V, the diagonal stress is simply dE/dV = k (V - V_target);
+    it vanishes exactly at V = V_target, so a variable-cell relaxation
+    converges there cleanly with zero residual force AND zero residual
+    stress. Nothing about the run looks wrong: no NaN, no close contact, no
+    runaway force, no symmetry change (the expansion is isotropic) -- only
+    the volume itself is nonsense. That is precisely why the volume_drift
+    guard exists, and why relax() has to actually run it.
+    """
+    implemented_properties = ["energy", "forces", "stress"]
+
+    def __init__(self, v_target, k=1e-5):
+        super().__init__()
+        self.v_target = v_target
+        self.k = k
+
+    def calculate(self, atoms=None, properties=("energy", "forces"),
+                  system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        dv = atoms.get_volume() - self.v_target
+        stress = np.zeros(6)
+        stress[:3] = self.k * dv
+        self.results = {"energy": 0.5 * self.k * dv ** 2,
+                        "forces": np.zeros((len(atoms), 3)),
+                        "stress": stress}
+
+
+def test_relax_catches_cell_explosion_via_volume_drift(cu, monkeypatch):
+    """CRITICAL 1: relax() used to run only check_frame (min_image,
+    close_contact, force, coordination) -- every one of which detects a cell
+    getting SMALLER or atoms colliding. check_scalars, which holds the
+    volume-drift guard, was never called from relax() at all, and
+    set_volume_reference was never called either, so GuardEngine._v0 stayed
+    None and the volume guard could not have fired even if it had been.
+
+    A model whose minimum sits at twice the true volume therefore relaxed to
+    a doubled cell and returned ok=True, converged=True, max|F| = 0, stress
+    ~ 0, spacegroup unchanged: a completely defensible-looking result that
+    is off by a factor of two in every extensive quantity.
+    """
+    v0 = cu.get_volume()
+    monkeypatch.setattr(
+        relax_mod, "get_calculator",
+        lambda *a, **kw: _VolumeMinimumCalculator(2.0 * v0, k=1e-5))
+    out = relax(cu, "emt", fmax=0.01, steps=500)
+    assert not out.ok, (
+        "a relaxation that doubled the cell volume must not report success"
+        f" (V/V0 = {out.atoms.get_volume() / v0:.3f})"
+        if hasattr(out, "atoms") else "")
+    assert out.guard == "volume_drift", out.guard
+
+
+def test_relax_volume_guard_tolerates_an_ordinary_cell_relaxation(cu, monkeypatch):
+    """The other side of the same wiring: a model whose minimum is only 5%
+    off in volume is a perfectly ordinary relaxation and must NOT trip the
+    25% volume_drift threshold. Pins that the fix arms the guard rather
+    than making relax() reject any cell change at all."""
+    v0 = cu.get_volume()
+    monkeypatch.setattr(
+        relax_mod, "get_calculator",
+        lambda *a, **kw: _VolumeMinimumCalculator(1.05 * v0, k=1e-3))
+    out = relax(cu, "emt", fmax=0.01, steps=500)
+    assert out.ok, getattr(out, "message", "")
+    assert 1.0 < out.atoms.get_volume() / v0 < 1.10
+
+
+def test_relax_reports_volume_drift_even_when_it_converges_immediately(cu, monkeypatch):
+    """The periodic in-run check is gated by guard_interval, so a relaxation
+    that starts already at a blown-up volume and converges in fewer than
+    guard_interval steps must still be caught -- by the mandatory final
+    check, which therefore has to cover scalars too, not just check_frame's
+    geometry checks."""
+    v0 = cu.get_volume()
+    blown = cu.copy()
+    blown.set_cell(blown.cell[:] * 1.3, scale_atoms=True)   # V/V0 = 2.197
+    monkeypatch.setattr(
+        relax_mod, "get_calculator",
+        lambda *a, **kw: _VolumeMinimumCalculator(blown.get_volume(), k=1e-5))
+    # Guard reference is the volume relax() is HANDED; the model is already
+    # at its own minimum there, so this converges at step 0 -- earlier than
+    # any periodic check beyond nsteps=0 could fire.
+    out = relax(blown, "emt", fmax=0.01, steps=500,
+                guard_config=GuardConfig(volume_drift=0.25))
+    assert out.ok, getattr(out, "message", "")   # relative to ITS OWN input
+    # ... but a run whose reference is the un-blown cell must trip.
+    out2 = relax(cu, "emt", fmax=0.01, steps=500,
+                 guard_config=GuardConfig(volume_drift=0.25))
+    assert not out2.ok and out2.guard == "volume_drift"
+    assert out2.step is not None
+    del v0
+
+
+def test_relax_does_not_false_trip_energy_jump_on_a_normal_relaxation(cu):
+    """CRITICAL 1, the judgement call: the energy-jump guard (|dE| > 0.05
+    eV/atom per check) is deliberately NOT armed during relax().
+
+    An optimizer's energy changes monotonically and by design, and the
+    changes are largest early on. Measured on this exact 108-atom EMT Cu
+    fixture, on starting geometries with NO close contacts at all (so
+    nothing else is wrong with them):
+
+        rattled 0.15 A (min dist 1.87 A -- no close contact, an ordinary
+            start): per-STEP max |dE|/atom = 0.060 eV, 1 of 60 steps > 0.05
+            (guard_interval=1); per 10 steps max = 0.256 eV/atom, 1 of 6
+        cell strained +10%, atoms pristine (min dist 2.80 A -- the textbook
+            variable-cell relaxation): per 10 steps max = 0.058 eV/atom,
+            2 of 9 checks > 0.05
+        cell strained +15%: per 10 steps max = 0.074 eV/atom, 7 of 13 > 0.05
+
+    So arming it would fail ordinary, correct relaxations -- the threshold
+    is calibrated for MD's fixed-timestep dynamics, where a 0.05 eV/atom
+    single-step jump really is numerical failure, not for an optimizer
+    deliberately taking the largest downhill step it can. The NaN/inf half
+    of the energy guard stays armed in relax(): that one is a genuine
+    numerical-failure detector with no false-positive mode (pinned in
+    tests/test_guards.py::test_nan_energy_trips_even_when_jump_guard_is_
+    unarmed).
+
+    The rattled case is the one asserted here: it is the only one of the
+    three that isolates the jump guard cleanly. The strained cases relax
+    the volume by 21-25%, which brings the (correctly armed) volume-drift
+    guard into play -- see test_relax_volume_reference_is_the_input_cell.
+    """
+    rattled_start = cu.copy()
+    rattled_start.rattle(0.15, seed=7)
+    out = relax(rattled_start, "emt", guard_interval=1)
+    assert out.ok, f"{getattr(out, 'guard', '')}: {getattr(out, 'message', '')}"
+
+
+def test_relax_volume_reference_is_the_input_cell(cu):
+    """Documents (and pins) what arming volume_drift in relax() means: the
+    reference is the volume of the structure relax() was HANDED, so the
+    guard measures how far the model's minimum sits from the caller's input
+    cell -- not how far a trajectory has wandered from equilibrium, which
+    is what the same 25% threshold means in md().
+
+    Consequence, measured on this fixture with EMT: a start strained +10%
+    in every lattice vector relaxes back by 25.5% in volume and therefore
+    TRIPS at the spec's default 0.25 threshold, while +8% (21.4%) does not.
+    That is deliberate: an input cell and a model that disagree by a
+    quarter of the cell volume is exactly the "model vs structure" mismatch
+    worth stopping on, and it is the same number the spec's guard table
+    gives. Callers who genuinely need a large volume change -- a
+    deliberately compressed high-`pressure` relaxation, a CSP candidate
+    generated far from equilibrium -- raise the threshold explicitly via
+    guard_config, which is what the per-run override is for.
+    """
+    plus_ten = cu.copy()
+    plus_ten.set_cell(plus_ten.cell[:] * 1.10, scale_atoms=True)
+    out = relax(plus_ten, "emt")
+    assert not out.ok and out.guard == "volume_drift", getattr(out, "guard", "ok")
+
+    relaxed = relax(plus_ten, "emt", guard_config=GuardConfig(volume_drift=0.5))
+    assert relaxed.ok, getattr(relaxed, "message", "")
+    assert abs(relaxed.atoms.get_volume() / plus_ten.get_volume() - 1) > 0.25
+
+    plus_eight = cu.copy()
+    plus_eight.set_cell(plus_eight.cell[:] * 1.08, scale_atoms=True)
+    assert relax(plus_eight, "emt").ok
+
+
 def test_relax_reduces_energy_and_forces(cu):
     r = relax(rattled(cu), "emt")
     assert r.ok and r.converged

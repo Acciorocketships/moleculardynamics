@@ -187,6 +187,41 @@ SCALAR_FIELDS = ("step", "time_fs", "stage", "epot_ev", "ekin_ev", "temp_K",
                  "a", "b", "c", "alpha", "beta", "gamma", "vol_A3",
                  "press_GPa", "com_speed")
 
+# The exact subset of SCALAR_FIELDS that GuardEngine.check_scalars reads.
+# Named here (next to SCALAR_FIELDS, the CSV column contract it must stay a
+# subset of) so the two callers that build such a row -- dynamics._scalar_row
+# and relax() -- share one definition instead of two drifting copies.
+GUARD_SCALAR_FIELDS = ("epot_ev", "vol_A3", "com_speed", "alpha", "beta", "gamma")
+
+
+def guard_scalar_row(atoms, *, com_speed=None) -> dict:
+    """Build the fields GuardEngine.check_scalars consumes, from `atoms`.
+
+    Every caller of check_scalars must go through this, so the field names
+    stay a single contract: dynamics._scalar_row extends the returned dict
+    into a full SCALAR_FIELDS CSV row, relax() passes it straight to
+    check_scalars.
+
+    COM speed MUST be |sum of momenta| / total mass, computed with no unit
+    conversion of its own -- get_momenta() and get_masses() are already in
+    ASE's native (eV, A, amu) unit system, the same system guards.py's
+    com_factor * sqrt(KB * T / M_total) threshold is built in. Any extra
+    factor here (e.g. dividing by FS) would silently detune the guard.
+    `com_speed` may be passed explicitly by a caller that knows the quantity
+    is meaningless for it: relax() passes 0.0, because an optimizer has no
+    velocities and therefore no COM motion to drift (FIRE's internal
+    velocity state is a search heuristic in generalized coordinates, not
+    physical momentum, and is not stored on `atoms` at all).
+    """
+    a, b, c, al, be, ga = atoms.cell.cellpar()
+    if com_speed is None:
+        p_total = atoms.get_momenta().sum(axis=0)
+        com_speed = float(np.linalg.norm(p_total) / atoms.get_masses().sum())
+    return {"epot_ev": float(atoms.get_potential_energy()),
+            "vol_A3": float(atoms.get_volume()), "com_speed": float(com_speed),
+            "a": a, "b": b, "c": c, "alpha": al, "beta": be, "gamma": ga}
+
+
 _AMU_PER_A3_TO_G_CM3 = 1.66053906660
 
 

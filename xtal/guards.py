@@ -1,7 +1,7 @@
 """Physicality guards. MLIPs fail by returning plausible garbage, not by
 raising — guards are the primary correctness mechanism."""
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import NamedTuple, Optional
 import numpy as np
 from ase import Atoms
@@ -21,6 +21,14 @@ class GuardTrip(NamedTuple):
     guard: str
     step: int
     message: str
+
+
+# Every guard name this module can emit. Single source of truth for the
+# names, so provenance can record an effective mode for each one (a run
+# with every guard disabled must not serialise identically to a fully
+# armed one) rather than only the sparse dict of user overrides.
+GUARD_NAMES = ("volume_drift", "close_contact", "energy", "force",
+               "com_drift", "min_image", "skew", "coordination")
 
 
 @dataclass
@@ -58,6 +66,42 @@ class GuardConfig:
                 "check_frame observations, so anything less than 1 has no "
                 "well-defined meaning.")
 
+    def mode_of(self, guard: str) -> str:
+        """Effective mode for `guard`: "fail" | "warn" | "off".
+
+        `modes` holds only the caller's overrides, so the default rule
+        (skew is warn-only per spec section 9's table, everything else
+        fails) lives here rather than being re-derived at each use site.
+        """
+        return self.modes.get(guard, "warn" if guard == "skew" else "fail")
+
+    def to_provenance(self) -> dict:
+        """The EFFECTIVE configuration, for the provenance record.
+
+        Not a repr and not the raw `modes` override dict: a reader has to
+        be able to tell exactly which guards were armed and at what
+        values, which means every threshold by name plus a resolved mode
+        for every guard in GUARD_NAMES -- including the ones the caller
+        never mentioned. Two runs differing only in guard configuration
+        used to produce byte-identical provenance records, so a fully
+        guarded run and a completely unguarded one were indistinguishable
+        after the fact.
+
+        All values are JSON-native (floats, ints, strings), so this
+        survives results._coerce_params unchanged and stays json.dumps-able.
+        """
+        thresholds = {f.name: getattr(self, f.name) for f in fields(self)
+                      if f.name != "modes"}
+        out = {"thresholds": thresholds,
+               "modes": {name: self.mode_of(name) for name in GUARD_NAMES}}
+        # Keys that match no real guard have no effect whatsoever; record
+        # them separately rather than letting them sit in `modes` looking
+        # like they did something.
+        ignored = {k: v for k, v in self.modes.items() if k not in GUARD_NAMES}
+        if ignored:
+            out["modes_ignored"] = ignored
+        return out
+
 
 class GuardEngine:
     def __init__(self, config: GuardConfig, *, cutoff: float,
@@ -68,6 +112,30 @@ class GuardEngine:
         m_total = atoms0.get_masses().sum()
         self._com_limit = config.com_factor * np.sqrt(KB * max(temperature_K, 1.0) / m_total)
         self._v0: Optional[float] = None
+        # The per-step energy-JUMP half of the "energy" guard is opt-in and
+        # off until a caller explicitly arms it; the NaN/inf half is always
+        # on. Reasons, one per caller:
+        #
+        #   md()    arms it at the start of PRODUCTION only. Spec section 9
+        #           scopes the |dE| > 0.05 eV/atom trip to production, and
+        #           Langevin warmup's stochastic kicks are not the fixed-
+        #           timestep conservative dynamics the threshold describes.
+        #           (This used to be inferred from `_v0 is not None`, which
+        #           happened to become true at exactly the same moment --
+        #           an accidental coupling that broke the instant relax()
+        #           needed a volume reference WITHOUT the jump guard.)
+        #
+        #   relax() never arms it. An optimizer's energy changes
+        #           monotonically and by design, and its early steps are
+        #           the largest ones it will ever take; measured on a
+        #           108-atom EMT Cu cell with no close contacts, an
+        #           ordinary +10% strained start exceeds 0.05 eV/atom on 2
+        #           of 9 guard checks (max 0.058) and a 0.15 A rattle
+        #           exceeds it per-STEP (max 0.060 eV/atom). Arming it
+        #           there would reject correct relaxations. See
+        #           tests/test_relax.py::test_relax_does_not_false_trip_
+        #           energy_jump_on_a_normal_relaxation.
+        self._energy_jump_armed = False
         self._last_epot: Optional[float] = None
         self._natoms = len(atoms0)
         self._ref_coord = self._coordination(atoms0)
@@ -83,8 +151,7 @@ class GuardEngine:
 
     # -- helpers ------------------------------------------------------------
     def _mode(self, guard: str) -> str:
-        default = "warn" if guard == "skew" else "fail"
-        return self.cfg.modes.get(guard, default)
+        return self.cfg.mode_of(guard)
 
     def _emit(self, guard: str, step: int, message: str) -> Optional[GuardTrip]:
         mode = self._mode(guard)
@@ -159,7 +226,18 @@ class GuardEngine:
         return {i: int(counts[i]) for i in metals}
 
     def set_volume_reference(self, v0: float) -> None:
+        """Arm the volume-drift guard against `v0`. Until this is called
+        the guard cannot fire at all (there is nothing to drift from), so
+        every operation that runs check_scalars must call it -- relax()
+        with the volume of the structure it was handed, md() with the
+        post-warmup volume (spec section 9: "V0 = post-warmup")."""
         self._v0 = v0
+
+    def arm_energy_jump(self) -> None:
+        """Turn on the per-step energy-JUMP check (see _energy_jump_armed).
+        Deliberately separate from set_volume_reference: relax() needs a
+        volume reference WITHOUT the jump check."""
+        self._energy_jump_armed = True
 
     # -- checks -------------------------------------------------------------
     def check_scalars(self, step: int, row: dict) -> Optional[GuardTrip]:
@@ -178,7 +256,7 @@ class GuardEngine:
             # its previous valid value and skip the jump check below.
         else:
             jump_trip = None
-            if self._last_epot is not None and self._v0 is not None:
+            if self._last_epot is not None and self._energy_jump_armed:
                 jump = abs(epot - self._last_epot) / self._natoms
                 if jump > self.cfg.energy_jump:
                     jump_trip = self._emit("energy", step,

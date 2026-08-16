@@ -7,10 +7,25 @@ from xtal.guards import GuardConfig
 from xtal.relax import relax
 
 
+# (6,6,6), not (3,3,3): the rhombohedral primitive fcc cell at a=3.6 has a
+# perpendicular width of only 2.08 A per repeat, so a (3,3,3) repeat is
+# 6.24 A -- below the 2*cutoff(5.0) + 0.5 = 10.5 A min-image requirement.
+# These two tests used to pass a (3,3,3) repeat, which meant relax() refused
+# it with min_image (its RunFailure was fed straight on into md() unnoticed,
+# since RunFailure also carries .atoms) and md() then SILENTLY auto-
+# supercelled it (2,2,2) up to exactly 216 atoms. md() no longer resizes
+# anything (review IMPORTANT 4), so the size is now stated here instead:
+# (6,6,6) is 12.47 A and 216 atoms -- bit-for-bit the same system the
+# auto-supercell was building all along, at the same runtime, with relax()
+# now genuinely running instead of failing.
+_RHOMBOHEDRAL_REPS = (6, 6, 6)
+
+
 def test_npt_runs_on_triclinic_cell(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    primitive = bulk("Cu", "fcc", a=3.6).repeat((3, 3, 3))  # rhombohedral, 27 atoms
+    primitive = bulk("Cu", "fcc", a=3.6).repeat(_RHOMBOHEDRAL_REPS)  # 216 atoms
     r = relax(primitive, "emt")
+    assert r.ok, getattr(r, "message", "")
     # M6: steps=300/warmup_steps=100 (not 800/200) -- measured to still
     # clear every assertion with margin (volume drift ~0.0085 against the
     # 0.10 limit; mean T ~291K inside (150,500)) in ~13s instead of ~32s.
@@ -28,8 +43,9 @@ def test_npt_runs_on_triclinic_cell(tmp_path, monkeypatch):
 
 def test_npt_frames_stay_in_user_orientation(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    primitive = bulk("Cu", "fcc", a=3.6).repeat((3, 3, 3))
+    primitive = bulk("Cu", "fcc", a=3.6).repeat(_RHOMBOHEDRAL_REPS)
     r = relax(primitive, "emt")
+    assert r.ok, getattr(r, "message", "")
     t = md(r, "emt", ensemble="NPT", T=200.0, steps=300, warmup_steps=100,
            sample_interval=100, seed=2, bulk_modulus_guess=140.0)
     assert t.ok

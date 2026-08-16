@@ -20,8 +20,10 @@ from ase.md.verlet import VelocityVerlet
 from .guards import GuardConfig, GuardEngine
 from .models import get_calculator, get_spec
 from .relax import as_atoms
-from .results import Provenance, RunDir, RunFailure, SCALAR_FIELDS, Trajectory
-from .structure import ensure_min_image, standard_cell, without_fixcom
+from .results import (Provenance, RunDir, RunFailure, SCALAR_FIELDS, Trajectory,
+                      guard_scalar_row)
+from .structure import (CellTooSmallError, ensure_min_image, standard_cell,
+                        without_fixcom)
 from .units import FS, KB, pressure_from_stress
 
 
@@ -39,6 +41,13 @@ class _GuardStop(Exception):
 
 def _scalar_row(step, time_fs, stage, atoms) -> dict:
     """Build one row matching SCALAR_FIELDS exactly (name and count).
+
+    The guard-relevant fields (epot_ev, vol_A3, com_speed and the three
+    cell angles) come from results.guard_scalar_row -- the single shared
+    definition of what GuardEngine.check_scalars consumes. relax() builds
+    its own guard row from that same function, so the two callers cannot
+    drift apart on field names or on how com_speed is computed. This
+    function adds the MD-only columns on top.
 
     Temperature MUST go through xtal.units.KB, never a hardcoded Boltzmann
     literal -- all physical constants live in units.py so nothing can drift
@@ -60,26 +69,15 @@ def _scalar_row(step, time_fs, stage, atoms) -> dict:
     NVE/NVT have no target pressure to hold, but the same physical
     definition of pressure applies to their logged column too.
     """
-    epot = float(atoms.get_potential_energy())
+    row = guard_scalar_row(atoms)
     ekin = float(atoms.get_kinetic_energy())
-    temp = ekin / (1.5 * KB * len(atoms))
-    a, b, c, al, be, ga = atoms.cell.cellpar()
     try:
         press = pressure_from_stress(atoms.get_stress(include_ideal_gas=True))
     except PropertyNotImplementedError:
         press = float("nan")
-    # COM speed MUST be |sum of momenta| / total mass, computed with no unit
-    # conversion of its own -- get_momenta() and get_masses() are already in
-    # ASE's native (eV, A, amu) unit system, the same system guards.py's
-    # com_factor * sqrt(KB * T / M_total) threshold is built in. Any extra
-    # factor here (e.g. dividing by FS) would silently detune the guard.
-    p_total = atoms.get_momenta().sum(axis=0)
-    com_speed = float(np.linalg.norm(p_total) / atoms.get_masses().sum())
-    return {"step": step, "time_fs": time_fs, "stage": stage, "epot_ev": epot,
-            "ekin_ev": ekin, "temp_K": temp, "a": a, "b": b, "c": c,
-            "alpha": al, "beta": be, "gamma": ga,
-            "vol_A3": float(atoms.get_volume()), "press_GPa": press,
-            "com_speed": com_speed}
+    row.update(step=step, time_fs=time_fs, stage=stage, ekin_ev=ekin,
+               temp_K=ekin / (1.5 * KB * len(atoms)), press_GPa=press)
+    return row
 
 
 class _Logger:
@@ -221,6 +219,17 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     to filter flicker across FUTURE observations, and there is none coming
     after this one.
 
+    md() never resizes the input. If the cell is too small for `model`'s
+    interaction cutoff (minimum perpendicular width < 2*cutoff + 0.5 A), a
+    RunFailure naming the `min_image` guard is returned instead -- the same
+    refusal relax() gives on the same structure, and for the same reason:
+    energy is extensive, so silently supercelling would silently change
+    every extensive quantity in the result and make the reported cell
+    parameters describe a different structure than the one passed in. To
+    fix it, load with structure.load(path, cutoff=...) (which supercells at
+    load time, where it is explicit and lands in provenance) or call
+    structure.make_supercell(atoms, reps) yourself.
+
     ensemble="NPT" runs flexible-cell NPT (ase.md.npt.NPT, i.e. combined
     Nose-Hoover thermostat + Parrinello-Rahman barostat): both the size AND
     shape of the cell respond to the target pressure. Internally this runs
@@ -241,7 +250,7 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
     # be carrying.
     atoms = without_fixcom(atoms)
     spec = get_spec(model)
-    atoms = ensure_min_image(atoms, spec.cutoff)
+    cfg = guard_config or GuardConfig()
     seed = int(np.random.default_rng().integers(2**31)) if seed is None else int(seed)
     rng = np.random.default_rng(seed)
 
@@ -250,8 +259,49 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         params={"op": "md", "ensemble": ensemble, "T": T, "P": P, "steps": steps,
                 "timestep": timestep, "warmup_steps": warmup_steps,
                 "sample_interval": sample_interval, "ttime": ttime, "ptime": ptime,
-                "bulk_modulus_guess": bulk_modulus_guess, "d3": d3},
+                "bulk_modulus_guess": bulk_modulus_guess, "d3": d3,
+                # These four all change what actually ran, and none of them
+                # used to be recorded (review CRITICAL 3): init_velocities
+                # decides whether there is a Maxwell-Boltzmann draw and a
+                # FixCom at all -- materially different physics --
+                # save_velocities decides whether the trajectory can ever
+                # support VDOS/transport analysis, max_walltime decides
+                # whether "the run ended" means "it finished", and
+                # guard_config decides whether ANY of the correctness net
+                # was armed.
+                "init_velocities": init_velocities,
+                "save_velocities": save_velocities,
+                "max_walltime": max_walltime,
+                "guard_config": cfg.to_provenance()},
         seed=seed, device=device, dtype=dtype)
+
+    # md() does not resize the structure it is handed -- exactly like
+    # relax() (see its docstring for the full argument: energy is
+    # extensive, so a silent supercell silently changes every extensive
+    # quantity in the result, and the reported cell parameters stop
+    # describing the structure the caller passed in). This used to call
+    # ensure_min_image with the default auto=True, so 32 atoms at 7.20 A
+    # came back as a completed run with provenance natoms=256 and a
+    # reported a = 14.400 A while relax() on the identical input refused.
+    #
+    # Gated on the min_image guard's own mode so the two paths stay
+    # consistent: at "fail" (the default) refusing here is just the same
+    # verdict the GuardEngine would reach, reached before doing thousands
+    # of steps of pointless work; at "warn"/"off" the caller has
+    # explicitly taken responsibility, so the run proceeds and the engine
+    # handles it exactly as it does in relax().
+    if cfg.mode_of("min_image") == "fail":
+        try:
+            ensure_min_image(atoms, spec.cutoff, auto=False)
+        except CellTooSmallError as exc:
+            return RunFailure(
+                guard="min_image", step=0,
+                message=(f"{exc}. md() does not resize the structure you pass "
+                         "it: load it with structure.load(path, cutoff=...) "
+                         "(which supercells at load time, where it is explicit "
+                         "and provenance-visible) or call "
+                         "structure.make_supercell(atoms, reps) yourself."),
+                atoms=atoms.copy(), provenance=provenance)
 
     run_dir = RunDir.create(name or f"md-{ensemble.lower()}", base=runs_base)
     provenance.write(run_dir.provenance_json)
@@ -312,8 +362,7 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
         # full list explicitly instead.
         atoms.set_constraint(atoms.constraints + [FixCom()])
 
-    engine = GuardEngine(guard_config or GuardConfig(), cutoff=spec.cutoff,
-                         temperature_K=T, atoms0=atoms)
+    engine = GuardEngine(cfg, cutoff=spec.cutoff, temperature_K=T, atoms0=atoms)
     deadline = None if max_walltime is None else time.monotonic() + max_walltime
     logger = _Logger(run_dir, engine, atoms, timestep_fs=timestep,
                      sample_interval=sample_interval,
@@ -340,6 +389,14 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
 
             logger.stage = 1
             engine.set_volume_reference(atoms.get_volume())
+            # Spec section 9 scopes the per-step |dE| > 0.05 eV/atom trip to
+            # PRODUCTION; Langevin warmup's stochastic kicks are not the
+            # fixed-timestep conservative dynamics that threshold describes.
+            # Armed explicitly here rather than inferred from "_v0 is not
+            # None" as it once was -- that coupling was accidental, and it
+            # broke the moment relax() needed a volume reference without
+            # the jump guard (see GuardEngine._energy_jump_armed).
+            engine.arm_energy_jump()
             run_dir.log_event(f"production: {ensemble} {steps} steps")
 
             if ensemble == "NVE":

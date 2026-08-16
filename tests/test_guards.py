@@ -315,6 +315,7 @@ def test_warn_mode_does_not_mask_later_fail_guard(cu):
     cfg = GuardConfig(modes={"energy": "warn"})
     eng = GuardEngine(cfg, cutoff=1.0, temperature_K=300.0, atoms0=cu)
     eng.set_volume_reference(cu.get_volume())
+    eng.arm_energy_jump()   # the jump half is opt-in (md production only)
     eng.check_scalars(1, base_row(cu))  # seeds _last_epot
 
     row2 = base_row(cu)
@@ -329,6 +330,7 @@ def test_warn_mode_does_not_mask_later_fail_guard(cu):
 def test_energy_jump_trips(cu):
     eng = make_engine(cu)
     eng.set_volume_reference(cu.get_volume())
+    eng.arm_energy_jump()
     row1 = base_row(cu)
     eng.check_scalars(1, row1)  # seed _last_epot
     row2 = base_row(cu)
@@ -337,9 +339,44 @@ def test_energy_jump_trips(cu):
     assert trip is not None and trip.guard == "energy"
 
 
+def test_energy_jump_is_off_until_armed(cu):
+    """The jump half of the "energy" guard is opt-in: md() arms it at the
+    start of production (spec section 9 scopes it there), relax() never
+    does (an optimizer's energy changes by design -- see
+    tests/test_relax.py::test_relax_does_not_false_trip_energy_jump_on_a_
+    normal_relaxation for the measured false-trip rates). A volume
+    reference alone must NOT arm it: that coupling was accidental and it
+    is what made wiring check_scalars into relax() impossible without
+    also importing a guard that fires on correct relaxations."""
+    eng = make_engine(cu)
+    eng.set_volume_reference(cu.get_volume())      # deliberately no arm call
+    row1 = base_row(cu)
+    eng.check_scalars(1, row1)
+    row2 = base_row(cu)
+    row2["epot_ev"] = row1["epot_ev"] + 10.0       # 0.3125 eV/atom
+    assert eng.check_scalars(2, row2) is None
+    eng.arm_energy_jump()
+    row3 = base_row(cu)
+    row3["epot_ev"] = row2["epot_ev"] + 10.0
+    trip = eng.check_scalars(3, row3)
+    assert trip is not None and trip.guard == "energy"
+
+
+def test_nan_energy_trips_even_when_jump_guard_is_unarmed(cu):
+    """The NaN/inf half of the energy guard is always on -- it is a genuine
+    numerical-failure detector with no false-positive mode, so relax()
+    (which never arms the jump half) still gets it."""
+    eng = make_engine(cu)
+    row = base_row(cu)
+    row["epot_ev"] = float("nan")
+    trip = eng.check_scalars(1, row)
+    assert trip is not None and trip.guard == "energy"
+
+
 def test_energy_jump_below_threshold_no_trip(cu):
     eng = make_engine(cu)
     eng.set_volume_reference(cu.get_volume())
+    eng.arm_energy_jump()
     row1 = base_row(cu)
     eng.check_scalars(1, row1)  # seed _last_epot
     row2 = base_row(cu)

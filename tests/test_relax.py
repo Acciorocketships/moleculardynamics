@@ -118,30 +118,36 @@ def test_relax_volume_guard_tolerates_an_ordinary_cell_relaxation(cu, monkeypatc
     assert 1.0 < out.atoms.get_volume() / v0 < 1.10
 
 
-def test_relax_reports_volume_drift_even_when_it_converges_immediately(cu, monkeypatch):
-    """The periodic in-run check is gated by guard_interval, so a relaxation
-    that starts already at a blown-up volume and converges in fewer than
-    guard_interval steps must still be caught -- by the mandatory final
-    check, which therefore has to cover scalars too, not just check_frame's
-    geometry checks."""
+def test_relax_final_check_covers_scalars_not_just_geometry(cu, monkeypatch):
+    """The periodic in-run scalar check is gated by guard_interval, and
+    nsteps=0 (which every interval divides) is the one step where V/V0 == 1
+    by construction. So a relaxation that converges before any later
+    periodic check fires -- exercised deterministically here with an
+    absurd guard_interval, and equally true of any relaxation converging in
+    fewer than guard_interval steps -- is caught ONLY if the mandatory
+    final check covers check_scalars too, not just check_frame's geometry
+    checks.
+    """
     v0 = cu.get_volume()
+    monkeypatch.setattr(
+        relax_mod, "get_calculator",
+        lambda *a, **kw: _VolumeMinimumCalculator(2.0 * v0, k=1e-5))
+    out = relax(cu, "emt", fmax=0.01, steps=500, guard_interval=1_000_000)
+    assert not out.ok, "only the nsteps=0 periodic check ever fired"
+    assert out.guard == "volume_drift"
+
+
+def test_relax_volume_reference_is_the_structure_it_was_handed(cu, monkeypatch):
+    """The reference is the input cell, so a model sitting exactly at the
+    volume it was GIVEN is a no-op relaxation and must pass, however
+    unusual that volume is in absolute terms."""
     blown = cu.copy()
     blown.set_cell(blown.cell[:] * 1.3, scale_atoms=True)   # V/V0 = 2.197
     monkeypatch.setattr(
         relax_mod, "get_calculator",
         lambda *a, **kw: _VolumeMinimumCalculator(blown.get_volume(), k=1e-5))
-    # Guard reference is the volume relax() is HANDED; the model is already
-    # at its own minimum there, so this converges at step 0 -- earlier than
-    # any periodic check beyond nsteps=0 could fire.
-    out = relax(blown, "emt", fmax=0.01, steps=500,
-                guard_config=GuardConfig(volume_drift=0.25))
-    assert out.ok, getattr(out, "message", "")   # relative to ITS OWN input
-    # ... but a run whose reference is the un-blown cell must trip.
-    out2 = relax(cu, "emt", fmax=0.01, steps=500,
-                 guard_config=GuardConfig(volume_drift=0.25))
-    assert not out2.ok and out2.guard == "volume_drift"
-    assert out2.step is not None
-    del v0
+    out = relax(blown, "emt", fmax=0.01, steps=500)
+    assert out.ok, getattr(out, "message", "")
 
 
 def test_relax_does_not_false_trip_energy_jump_on_a_normal_relaxation(cu):

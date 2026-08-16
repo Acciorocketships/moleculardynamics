@@ -95,6 +95,36 @@ def thermal_expansion(x, model: str,
                       temperatures=(100.0, 200.0, 300.0, 400.0, 500.0),
                       md_kwargs: dict | None = None,
                       relax_kwargs: dict | None = None) -> ExpansionResult:
+    """Relax once, then run MD at each temperature in turn, each starting
+    from the previous temperature's final frame (spec section 7.3 -- it
+    cuts equilibration substantially). Returns per-T cell statistics and
+    weighted-fit expansion coefficients.
+
+    KNOWN LIMITATION -- THE QUOTED ALPHA UNCERTAINTIES ARE UNDERSTATED,
+    BY ROUGHLY A FACTOR OF 3. Do not quote `alphas[axis][1]` or
+    `alpha_volumetric[1]` as a defensible error bar without widening it.
+
+    Evidence: for a cubic crystal alpha_a = alpha_b = alpha_c exactly, by
+    symmetry. Three of four test runs violated that at reduced chi-squared
+    ~9-13 across the three axes -- i.e. the three fitted values disagree
+    with each other far beyond their stated uncertainties, which for
+    quantities that are equal by symmetry can only mean the uncertainties
+    are too small, by about sqrt(9..13) ~ 3x.
+
+    Where it enters: NOT in block_average, which is well calibrated
+    per-run (see xtal/analysis/lattice.py). The most likely cause is this
+    function's own chaining: because each temperature starts from the
+    previous one's final frame, the per-T mean cell parameters are
+    serially correlated, while fit_alpha's weighted least squares assumes
+    independent points and therefore under-propagates into the slope. A
+    proper diagnosis and fix (correlated-error propagation, or
+    independent runs per temperature at much greater cost) is its own
+    piece of work and has not been done.
+
+    `nonlinear[axis]` (chi2_red > 4) is affected by the same issue: it
+    will over-report non-linearity, since inflated chi-squared is exactly
+    the symptom above.
+    """
     from ..dynamics import md   # late import: avoids circulars
     md_kwargs = dict(md_kwargs or {})
     result = ExpansionResult(temperatures=tuple(temperatures))

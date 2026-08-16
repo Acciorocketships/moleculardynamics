@@ -6,10 +6,29 @@ physicality guards, full provenance, validation scorecards.
 `xtal` runs geometry relaxation and molecular dynamics on crystal structures
 against any machine-learned interatomic potential (MLIP) that exposes an ASE
 `Calculator`, plus the built-in EMT potential for fast, dependency-free
-smoke testing. Every run is checked against a set of physicality guards
-(volume drift, close contacts, energy jumps, coordination changes, ...) so a
-model that fails by returning plausible-looking garbage — the normal MLIP
-failure mode — is caught rather than silently reported as a result.
+smoke testing. Both `relax()` and `md()` are checked against a set of
+physicality guards (volume drift, close contacts, coordination changes,
+minimum-image violations, runaway forces, ...) so a model that fails by
+returning plausible-looking garbage — the normal MLIP failure mode — is
+caught rather than silently reported as a result.
+
+One guard is scoped: the per-step energy-jump check (|ΔE| > 0.05 eV/atom)
+runs in `md()` production only. It is not armed during `md()` warmup
+(Langevin kicks are not the conservative fixed-timestep dynamics the
+threshold describes) or during `relax()` (an optimizer's energy changes
+monotonically and by design — measured on 108-atom EMT Cu, an ordinary
++10% strained start exceeds the threshold on 2 of 9 guard checks, so
+arming it would reject correct relaxations). The NaN/inf half of that
+guard is always armed. Every threshold and every guard's fail/warn/off
+mode is overridable per run via `guard_config=`, and the effective
+configuration is recorded in provenance.
+
+Neither operation ever resizes your structure. If a cell is too small for
+the model's interaction cutoff, both return a `RunFailure` naming the
+`min_image` guard rather than silently building a supercell — energy is
+extensive, so a silent supercell would silently change every extensive
+quantity in the result. Supercell explicitly instead:
+`load(path, cutoff=...)` or `make_supercell(atoms, reps)`.
 
 ## Install
 
@@ -39,25 +58,61 @@ rest of a `--models` batch.
 ```python
 from xtal import load, relax, md, thermal_expansion
 
-s = load("my_compound.cif", cutoff=6.0)
-opt = relax(s, "mace-mp")                       # variable-cell
+s = load("my_compound.cif", cutoff=5.0)
+opt = relax(s, "emt")                           # variable-cell
 print(opt.cell_parameters, opt.spacegroup_after)
 
-traj = md(opt, "mace-mp", ensemble="NPT", T=300, steps=50_000, seed=1)
+traj = md(opt, "emt", ensemble="NPT", T=300, steps=50_000, seed=1)
 print(traj.lattice_parameters())                # (mean, err) per parameter
 
-exp = thermal_expansion(s, "mace-mp", temperatures=(100, 200, 300, 400))
+exp = thermal_expansion(s, "emt", temperatures=(100, 200, 300, 400))
 print(exp.alphas)
 ```
 
-(Swap `"mace-mp"` for `"emt"` to run the same code with zero extra installs
-— useful for trying the API before committing to an MLIP install.)
+**On the model name.** The example above uses `"emt"` because EMT is the
+only model this code has ever actually been run against. `xtal` registers
+four MLIP factories — `mace-mp`, `chgnet`, `orb-v3`, `mattersim` — and
+swapping the name is all the API asks of you, but **none of those four
+code paths has ever been executed**: no MLIP package is installed in the
+environment this was developed and tested in, so every one of them is an
+untested import-and-construct path. Expect to debug the factory the first
+time you use one. EMT, by contrast, is elemental-metal-only (it has no
+parameters for O, N, C, ...), so it is a smoke-test potential, not a
+research one. This is a real gap between what the registry advertises and
+what has been demonstrated.
 
 Failures return `RunFailure` (guard name, step, saved frame) — never a
-plausible wrong number. Every run writes `runs/<name>/provenance.json`
-(code versions, git commit, structure hash, full parameters) alongside its
-trajectory and scalar log, so any result can be traced back to exactly what
-produced it.
+plausible wrong number.
+
+**Where provenance lands.** `md()` creates `runs/<name>-<timestamp>/` and
+writes `provenance.json` (code versions, git commit, structure hash, seed,
+device/dtype, every call parameter including the effective guard
+configuration) alongside `input.extxyz`, `scalars.csv`, `frames.traj`,
+`events.log` and `result.json`. **`relax()` writes nothing to disk** — it
+has no trajectory or scalar stream to stream, and is meant to be callable
+in bulk. Its provenance is returned in memory on the result:
+`result.provenance.to_dict()`, or `result.provenance.write(path)` to
+persist it yourself.
+
+## Units and conventions
+
+User-facing units are **K, GPa, eV, Å, fs** everywhere; all conversion to
+and from ASE's internal units lives in `xtal/units.py` and nowhere else.
+
+- `RunResult.stress_gpa` is Voigt-ordered `[xx, yy, zz, yz, xz, xy]` in GPa
+  and follows **ASE's sign convention: positive means tension.** It is
+  σ = (1/V) ∂E/∂ε, so a cell held under 5 GPa of pressure reports
+  `stress_gpa[:3] ≈ -5`, not `+5`. Hydrostatic pressure is minus the mean
+  of the first three components — which is why the `press_GPa` column in
+  `scalars.csv` (already flipped, positive = compression) has the opposite
+  sign to `stress_gpa`.
+- `scalars.csv`'s `com_speed` column is `|Σp| / M_total` in **ASE's native
+  units** — Å per ASE time unit, where 1 ASE time unit = 10.1805 fs.
+  Multiply by `xtal.units.FS` (≈ 0.0982) for Å/fs. It is deliberately not
+  converted: the `com_drift` guard threshold is built in the same native
+  system.
+- Cells are normalized to a standard orientation on load, and PBC is always
+  `[True]*3`.
 
 ## CLI
 
@@ -86,7 +141,13 @@ This relaxes and runs 300 K NPT on each reference structure in the chosen
 set, compares the resulting cell parameters against the deposited
 experimental cell, and writes one JSON per (model, structure) plus a merged
 Markdown scorecard — so before picking a model for real work you can check
-it against evidence instead of reputation. Two kinds of "can't run this
+it against evidence instead of reputation. Each row carries the length
+error (%, supercell-corrected — references are compared against the
+deposited *single* cell however large a supercell the model's cutoff
+forced), the angle deviation (absolute degrees), and an explicit PASS/FAIL
+against that entry's own tolerances. The MD is seeded by default, and each
+row records its `seed` and `run_dir` so it can be traced back to the
+provenance record of the run that produced it. Two kinds of "can't run this
 one" are handled without aborting the batch, each recorded as its own
 `md_status` so you can tell them apart at a glance: a requested model
 whose package isn't installed is recorded `unavailable`; a reference
@@ -108,6 +169,26 @@ real model-vs-experiment comparison. In short: this engine has the
 machinery to be validated against experiment, but that comparison has not
 actually been run yet — don't take "the validation harness exists" as "the
 results have been checked against experimental data."
+
+## Known limitation: thermal-expansion uncertainties are understated
+
+`thermal_expansion()` returns α per axis and volumetric α with fit
+uncertainties. **Those uncertainties are too small, by roughly a factor of
+3. Do not quote them as-is.**
+
+For a cubic crystal α_a = α_b = α_c exactly, by symmetry. Three of four
+test runs violated that at reduced chi-squared ≈ 9–13 — the three fitted
+values disagree with each other far beyond their stated error bars, which
+for quantities that are equal by construction can only mean the error bars
+are too small (by about √(9–13) ≈ 3×). It does not come from
+`block_average`, which is well calibrated per run; the most likely source
+is that `thermal_expansion` chains each temperature from the previous
+one's final frame (spec-mandated, and it does cut equilibration cost),
+which makes the per-temperature means serially correlated while
+`fit_alpha`'s weighted least squares assumes they are independent.
+Diagnosing and fixing that properly is its own piece of work and has not
+been done. The `nonlinear` flags (chi² > 4) are affected the same way and
+will over-report non-linearity.
 
 ## Testing
 

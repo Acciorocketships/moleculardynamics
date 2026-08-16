@@ -164,6 +164,24 @@ class RunDir:
 
 @dataclass
 class RunResult:
+    """The result of a relax(). Units are the user-facing set: eV, Å, GPa.
+
+    `stress_gpa` is the ASE stress, converted to GPa, in Voigt order
+    [xx, yy, zz, yz, xz, xy]. **ASE's sign convention: POSITIVE means
+    TENSION.** It is sigma = (1/V) dE/d(strain), so a stretched cell (whose
+    energy rises on further stretching) has positive diagonal components,
+    and a compressed cell has negative ones. Hydrostatic pressure is
+    therefore MINUS the mean of the first three components -- a cell under
+    5 GPa of pressure reports stress_gpa[:3] ~ -5, not +5. This is spec
+    section 4's required note at the one place the convention crosses the
+    public API; xtal.units.pressure_from_stress is the single place that
+    flip is implemented, and nothing should re-derive it inline.
+
+    `provenance` is held in memory (see .to_dict() / .write(path)).
+    relax() does not create a run directory -- only md() does, since only
+    md() has a trajectory and a scalar stream to stream to disk. A caller
+    who wants a relaxation's provenance on disk writes it themselves.
+    """
     atoms: Atoms
     energy: float
     forces: np.ndarray
@@ -197,6 +215,19 @@ class RunFailure:
         return False
 
 
+#: Column contract for scalars.csv, in order (Trajectory.scalars reads the
+#: header positionally). Units: eV (epot_ev, ekin_ev), K (temp_K), Å
+#: (a, b, c), degrees (alpha, beta, gamma), Å^3 (vol_A3), GPa (press_GPa,
+#: with ASE's sign already flipped by units.pressure_from_stress so
+#: positive = compression, the ordinary meaning of "pressure"), fs
+#: (time_fs).
+#:
+#: com_speed is |sum of momenta| / total mass in ASE's NATIVE units --
+#: Å per ASE time unit, where 1 ASE time unit = 1/ase.units.fs = 10.1805
+#: fs. Multiply by units.FS (= ase.units.fs ~ 0.0982) to read it as Å/fs.
+#: Deliberately left unconverted: guards.py's com_drift threshold,
+#: com_factor * sqrt(k_B T / M_total), is built in that same native system,
+#: and any conversion here would silently detune it.
 SCALAR_FIELDS = ("step", "time_fs", "stage", "epot_ev", "ekin_ev", "temp_K",
                  "a", "b", "c", "alpha", "beta", "gamma", "vol_A3",
                  "press_GPa", "com_speed")

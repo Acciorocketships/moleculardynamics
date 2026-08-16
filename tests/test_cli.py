@@ -177,6 +177,83 @@ def test_cli_md_supercell_flag_builds_and_reports(tmp_path, capsys, monkeypatch)
     assert "completed" in out
 
 
+def test_cli_supercell_flag_ignores_stale_info_when_no_resize_needed(
+        cu, tmp_path, capsys):
+    """A file can carry atoms.info["supercell_reps"] left over from some
+    earlier, unrelated build (most realistically: it IS a prior run's own
+    run_dir/input.extxyz, which stores whatever the atoms object carried
+    at write time) without this load needing any resize at all --
+    ensure_min_image only sets that key when IT builds a supercell, but
+    ase.io.write/read round-trips arbitrary info keys regardless of who
+    put them there or when. `cu` (108 atoms, 10.8 A cubic) already clears
+    EMT's 10.5 A min-image requirement, so --supercell must do nothing --
+    and must not report a supercell line just because a stale (2, 2, 2)
+    key happens to be sitting in atoms.info.
+    """
+    cu.info["supercell_reps"] = (2, 2, 2)
+    p = tmp_path / "cu_stale.extxyz"
+    ase.io.write(str(p), cu)
+    code = main(["relax", str(p), "--model", "emt", "--supercell"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "supercell built" not in out
+    assert "converged" in out
+
+
+def test_cli_supercell_flag_genuine_resize_reports_plain_ints(tmp_path, capsys, monkeypatch):
+    """A real resize must still be reported correctly, with plain Python
+    ints -- even when the input file ALSO carries a stale, round-trip-
+    tainted supercell_reps in its info (e.g. left over from an unrelated
+    earlier build). The old code trusted and composed that inherited
+    value (`prior * reps`, both `np.int64` once read back from disk),
+    so a genuine (2, 2, 2) resize on top of a stale (2, 2, 2) prior
+    reported a fabricated `reps=(np.int64(4), np.int64(4), np.int64(4))`
+    -- wrong magnitude AND numpy scalars. The report must instead reflect
+    only what THIS call actually built, in plain ints.
+    """
+    monkeypatch.chdir(tmp_path)
+    small = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))  # 32 atoms, 7.2 A
+    small.info["supercell_reps"] = (2, 2, 2)  # stale, unrelated to this load
+    p = tmp_path / "small_stale.extxyz"
+    ase.io.write(str(p), small)  # round-trips supercell_reps to np.int64 on read
+    code = main(["relax", str(p), "--model", "emt", "--supercell"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "supercell built: reps=(2, 2, 2) -> 256 atoms (was 32)" in out
+    assert "np.int64" not in out
+
+
+def test_cli_md_supercell_round_trip_reports_no_supercell_on_second_run(
+        tmp_path, capsys, monkeypatch):
+    """The review's own repro: `md --supercell` on an undersized cell
+    writes its resolved (already-expanded) atoms to run_dir/input.extxyz,
+    supercell_reps and all. Feeding THAT file back through `md --supercell`
+    needs no further resize (256 atoms at 14.4 A clears EMT's 10.5 A
+    requirement) and must report no supercell line on the second run --
+    not a fabricated "supercell built" fed by the stale key the first run's
+    own output happens to carry.
+    """
+    monkeypatch.chdir(tmp_path)
+    p = _write_undersized_cu(tmp_path)
+    code = main(["md", str(p), "--model", "emt", "--ensemble", "NVT",
+                 "--steps", "10", "--warmup-steps", "0",
+                 "--sample-interval", "5", "--seed", "1", "--supercell"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "supercell built" in out
+    run_dir_line = [l for l in out.splitlines() if l.startswith("completed:")][0]
+    run_dir = run_dir_line.split("completed:", 1)[1].strip()
+    capsys.readouterr()
+
+    code2 = main(["md", f"{run_dir}/input.extxyz", "--model", "emt",
+                  "--ensemble", "NVT", "--steps", "10", "--warmup-steps", "0",
+                  "--sample-interval", "5", "--seed", "1", "--supercell"])
+    assert code2 == 0
+    out2 = capsys.readouterr().out
+    assert "supercell built" not in out2
+    assert "completed" in out2
+
+
 def test_cli_scorecard(tmp_path, capsys):
     j = tmp_path / "emt__x.json"
     j.write_text(json.dumps({"model": "emt", "structure": "x",

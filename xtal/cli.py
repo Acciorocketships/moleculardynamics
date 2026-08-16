@@ -93,6 +93,22 @@ def _load_for_cli(path, model, *, supercell: bool):
     Returns (atoms, None) on success, or (None, exit_code) if the caller
     should return that code immediately (a readable message has already
     been printed, no traceback).
+
+    Whether THIS call built a supercell is determined by comparing a
+    cutoff-free read of the same file against the actual (possibly
+    cutoff-expanded) result, NOT by reading atoms.info["supercell_reps"]
+    off the returned atoms. That key is set by structure.ensure_min_image
+    and is ordinary Atoms.info -- it round-trips through ase.io.write/read
+    on .extxyz. md() writes its resolved atoms (supercell already applied)
+    to its own run_dir/input.extxyz, so feeding a prior run's own output
+    back into `xtal md/relax --supercell` produced a structure that
+    already carries a stale supercell_reps on disk -- and this function
+    used to report a supercell "built" even on a call that resized
+    nothing, because the key was never cleared and never re-derived from
+    what THIS call actually did. Comparing atom counts (and, for the
+    reps themselves, cell-vector lengths) between the two reads is immune
+    to that: it reflects only what this specific load did, regardless of
+    what the file happened to arrive carrying.
     """
     from .structure import load, CellTooSmallError
     from .models import get_spec
@@ -108,10 +124,12 @@ def _load_for_cli(path, model, *, supercell: bool):
         print(f"FAILED guard=min_image step=0: {exc}")
         return None, 1
     if supercell:
-        reps = tuple(atoms.info.get("supercell_reps", (1, 1, 1)))
-        if reps != (1, 1, 1):
+        raw = load(path)  # no cutoff -> ensure_min_image never runs
+        if len(atoms) != len(raw):
+            reps = tuple(int(round(r)) for r in
+                        atoms.cell.lengths() / raw.cell.lengths())
             print(f"supercell built: reps={reps} -> {len(atoms)} atoms "
-                 f"(was {len(atoms) // (reps[0] * reps[1] * reps[2])})")
+                 f"(was {len(raw)})")
     return atoms, None
 
 

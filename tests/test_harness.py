@@ -19,11 +19,25 @@ def test_builtin_entry_loads():
     assert len(atoms) >= 4
 
 
-def test_missing_cif_raises_actionable_error():
-    """Every source="cod" entry is unfulfilled today (curation is out of
-    scope for this task — see xtal/validation/data/README.md): load_reference
-    must fail loudly and name the missing file, not silently fabricate or
-    skip the structure."""
+@pytest.fixture
+def no_cifs(tmp_path, monkeypatch):
+    """Point the reference data directory at an empty dir.
+
+    These tests exercise the missing-reference PATH, not the fact that any
+    particular structure is uncurated. Pinning them to specific names (mgo,
+    urea, ...) made them fail the moment those CIFs were curated -- the same
+    class of breakage as a test that depends on a feature being
+    unimplemented. Redirecting the data dir keeps them testing the mechanism
+    forever, whatever the curation state.
+    """
+    from xtal.validation import references as _refs
+    monkeypatch.setattr(_refs, "_DATA", tmp_path / "empty_refs")
+    return tmp_path
+
+
+def test_missing_cif_raises_actionable_error(no_cifs):
+    """load_reference must fail loudly and name the missing file, not
+    silently fabricate or skip the structure."""
     entry = next(e for e in REFERENCES if e.name == "mgo")
     with pytest.raises(FileNotFoundError, match=r"mgo\.cif"):
         load_reference(entry)
@@ -148,12 +162,12 @@ def test_unavailable_row_not_confused_with_a_broken_install(tmp_path, monkeypatc
 
 # -- known defect (review round 2): a missing reference CIF used to raise
 # a raw FileNotFoundError out of validate_structure(), the same way an
-# uninstalled model used to raise ModuleNotFoundError above. Every
-# source="cod" entry (mgo, urea, cu_acac2 in the "smoke" set) has no
-# curated CIF in this repo yet -- see xtal/validation/data/README.md --
-# so this is not a contrived edge case, it's what running the README's own
-# flagship `xtal validate --set smoke` example does today.
-def test_run_validation_records_missing_reference_without_raising(tmp_path):
+# uninstalled model used to raise ModuleNotFoundError above. Some
+# source="cod" entries are still uncurated (quartz, naphthalene, calcite,
+# mof5), so this is not a contrived edge case -- it is what `xtal validate
+# --set full` does today. The no_cifs fixture makes the test independent of
+# exactly which ones are curated.
+def test_run_validation_records_missing_reference_without_raising(tmp_path, no_cifs):
     reports = run_validation(["emt"], tag="smoke",
                              out_dir=tmp_path / "scorecard", md_steps=50)
     assert len(reports) == 3  # mgo, urea, cu_acac2 -- the smoke-tagged entries
@@ -166,7 +180,7 @@ def test_run_validation_records_missing_reference_without_raising(tmp_path):
         assert (tmp_path / "scorecard" / f"emt__{r['structure']}.json").exists()
 
 
-def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path):
+def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path, no_cifs):
     """A caller must be able to tell "go curate a CIF" apart from "go pip
     install a package" from the status string alone -- they are different
     problems with different fixes, so "missing_reference" must not collapse
@@ -182,7 +196,7 @@ def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path):
     assert missing_ref["md_status"] != unavailable["md_status"]
 
 
-def test_merge_scorecard_renders_missing_reference_row_without_crashing(tmp_path):
+def test_merge_scorecard_renders_missing_reference_row_without_crashing(tmp_path, no_cifs):
     entry = next(e for e in REFERENCES if e.name == "urea")
     validate_structure("emt", entry, md_steps=50, out_dir=tmp_path / "scorecard")
     table = merge_scorecard([tmp_path / "scorecard" / "emt__urea.json"],

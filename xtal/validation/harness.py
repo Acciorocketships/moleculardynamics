@@ -226,7 +226,8 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
 
 def run_validation(models: list[str], tag: str = "smoke",
                    out_dir="scorecard", md_steps: int = 20_000,
-                   seed: int = DEFAULT_SEED) -> list[dict]:
+                   seed: int = DEFAULT_SEED,
+                   md_kwargs: dict | None = None) -> list[dict]:
     """Run every (model, structure) pair for `tag`, one JSON each.
 
     Neither an uninstalled model nor a missing reference CIF aborts the
@@ -234,7 +235,8 @@ def run_validation(models: list[str], tag: str = "smoke",
     "unavailable" or "missing_reference" row instead, so every other
     (model, structure) pair still gets a chance to run.
     """
-    return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir, seed=seed)
+    return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir, seed=seed,
+                              md_kwargs=md_kwargs)
             for m in models for e in get_references(tag)]
 
 

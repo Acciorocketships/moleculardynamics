@@ -295,6 +295,8 @@ def test_cli_validate_all_unavailable_exits_nonzero(tmp_path, monkeypatch):
 
 
 def test_cli_validate_smoke_set_reports_missing_reference_cleanly(tmp_path, capsys, monkeypatch):
+    from xtal.validation import references as _refs
+    monkeypatch.setattr(_refs, "_DATA", tmp_path / "empty_refs")
     """This is the README's own flagship example (`xtal validate --set
     smoke`) -- none of the smoke set's reference CIFs are curated into
     this repo yet (see xtal/validation/data/README.md), so every row comes

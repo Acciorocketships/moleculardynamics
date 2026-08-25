@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import pytest
 from xtal.validation.references import REFERENCES, get_references, load_reference
 from xtal.validation.harness import validate_structure, merge_scorecard, run_validation
@@ -342,3 +343,38 @@ def test_explicit_seed_overrides_the_default(tmp_path):
         "emt", entry, md_steps=200, seed=4242, out_dir=tmp_path / "scorecard",
         md_kwargs=dict(warmup_steps=50, sample_interval=50))
     assert report["seed"] == 4242
+
+
+# -- found by running the real pipeline, not by review: validate_structure()
+# accepted md_kwargs but run_validation() did not forward it, and neither
+# accepted relax_kwargs at all. So the batch entry point behind
+# `xtal validate` could not configure precision, guards, warmup or sampling
+# on EITHER leg. Invisible to a reviewer reading the signature (it looks
+# complete on its own); immediate the first time you try to pass something
+# through it.
+def test_run_validation_forwards_md_kwargs(tmp_path):
+    reports = run_validation(["emt"], tag="test", out_dir=tmp_path / "sc",
+                             md_steps=20,
+                             md_kwargs=dict(warmup_steps=5, sample_interval=5))
+    assert reports[0]["md_status"] == "completed"
+    prov = json.loads((Path(reports[0]["run_dir"]) / "provenance.json").read_text())
+    assert prov["params"]["warmup_steps"] == 5
+    assert prov["params"]["sample_interval"] == 5
+
+
+def test_run_validation_forwards_relax_kwargs(tmp_path):
+    """The relax leg is a different computation from the MD leg, with its own
+    precision needs and its own cost. A caller must be able to configure it."""
+    loose = run_validation(["emt"], tag="test", out_dir=tmp_path / "loose",
+                           md_steps=20,
+                           relax_kwargs=dict(fmax=0.3, steps=5),
+                           md_kwargs=dict(warmup_steps=5, sample_interval=5))[0]
+    tight = run_validation(["emt"], tag="test", out_dir=tmp_path / "tight",
+                           md_steps=20,
+                           relax_kwargs=dict(fmax=0.001, steps=3),
+                           md_kwargs=dict(warmup_steps=5, sample_interval=5))[0]
+    # A 3-step budget against fmax=0.001 cannot converge; a 5-step budget
+    # against fmax=0.3 can. If relax_kwargs were ignored, both legs would run
+    # with identical defaults and these two flags could not differ.
+    assert loose["relax_converged"] is True
+    assert tight["relax_converged"] is False

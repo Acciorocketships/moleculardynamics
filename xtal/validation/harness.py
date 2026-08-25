@@ -115,12 +115,18 @@ def _within(err, tolerance):
 
 def validate_structure(model: str, entry: ReferenceEntry, *,
                        md_steps: int = 20_000, md_kwargs: dict | None = None,
+                       relax_kwargs: dict | None = None,
                        seed: int = DEFAULT_SEED, out_dir="scorecard") -> dict:
     from ..dynamics import md
     from ..models import get_spec
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     md_kwargs = dict(md_kwargs or {})
+    # The relax leg needs its own knobs: it is a different computation
+    # with different precision needs (tight forces) and its own cost.
+    # Without this the batch entry point could configure the MD leg and
+    # not the relaxation that precedes it.
+    relax_kwargs = dict(relax_kwargs or {})
     seed = md_kwargs.pop("seed", seed)
     # Simulate at the temperature the reference was MEASURED at, not a
     # hardcoded 300 K -- otherwise the comparison carries a thermal
@@ -177,7 +183,7 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
             and _within(ang, entry.tolerance_deg))
 
     try:
-        r = relax(atoms, model)
+        r = relax(atoms, model, **relax_kwargs)
     except ModuleNotFoundError as exc:
         # The requested model's package (mace-torch, chgnet, orb-models,
         # mattersim, ...) isn't importable in THIS environment -- these
@@ -227,7 +233,8 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
 def run_validation(models: list[str], tag: str = "smoke",
                    out_dir="scorecard", md_steps: int = 20_000,
                    seed: int = DEFAULT_SEED,
-                   md_kwargs: dict | None = None) -> list[dict]:
+                   md_kwargs: dict | None = None,
+                   relax_kwargs: dict | None = None) -> list[dict]:
     """Run every (model, structure) pair for `tag`, one JSON each.
 
     Neither an uninstalled model nor a missing reference CIF aborts the
@@ -236,7 +243,8 @@ def run_validation(models: list[str], tag: str = "smoke",
     (model, structure) pair still gets a chance to run.
     """
     return [validate_structure(m, e, md_steps=md_steps, out_dir=out_dir, seed=seed,
-                              md_kwargs=md_kwargs)
+                              md_kwargs=md_kwargs,
+                              relax_kwargs=relax_kwargs)
             for m in models for e in get_references(tag)]
 
 

@@ -41,6 +41,13 @@ class ReferenceEntry:
     tags: frozenset = frozenset()
     builder: Optional[Callable[[], Atoms]] = None
     notes: str = ""
+    # Temperature of the DEPOSITED determination, in K. The harness runs
+    # its MD here rather than at a hardcoded 300 K: comparing a 300 K
+    # simulation against a cell measured at 100 K builds a thermal
+    # expansion offset straight into the error. COD has no
+    # room-temperature Cu(acac)2 -- its holdings are a 100 K pressure
+    # series plus one at 190 K -- which is exactly how this gap surfaced.
+    temperature_K: float = 300.0
 
 
 def _build_cu() -> Atoms:
@@ -65,14 +72,16 @@ REFERENCES: list[ReferenceEntry] = [
                    tolerance_pct=3.0, tags=frozenset({"test"}),
                    builder=_build_cu, notes="EMT-compatible harness self-test"),
     ReferenceEntry("mgo", "cod", (4.212, 4.212, 4.212, 90, 90, 90),
-                   tags=frozenset({"smoke", "full"}),
-                   notes="periclase; ionic baseline — if this fails, stop"),
+                   tags=frozenset({"smoke", "full"}), temperature_K=297.15,
+                   notes="periclase; ionic baseline — if this fails, stop. "
+                         "COD 9000490, deposited a=4.211 A at 297.15 K"),
     ReferenceEntry("quartz", "cod", (4.913, 4.913, 5.405, 90, 90, 120),
                    tags=frozenset({"full"}),
                    notes="alpha-quartz; anisotropic expansion, classic data"),
     ReferenceEntry("urea", "cod", (5.582, 5.582, 4.686, 90, 90, 90),
-                   tags=frozenset({"smoke", "full"}),
-                   notes="H-bonded organic; superbly characterized"),
+                   tags=frozenset({"smoke", "full"}), temperature_K=296.0,
+                   notes="H-bonded organic; superbly characterized. "
+                         "COD 1544223, deposited 5.589/4.680 A at 296 K"),
     ReferenceEntry("naphthalene", "cod", None, tags=frozenset({"full"}),
                    notes="vdW organic; the D3 sensitivity showcase; P2_1/a"),
     ReferenceEntry("calcite", "cod", (4.988, 4.988, 17.061, 90, 90, 120),
@@ -82,8 +91,11 @@ REFERENCES: list[ReferenceEntry] = [
                    tags=frozenset({"full"}),
                    notes="IRMOF-1; negative thermal expansion; metal-organic"),
     ReferenceEntry("cu_acac2", "cod", None, tags=frozenset({"smoke", "full"}),
+                   temperature_K=190.0,
                    notes="Cu(acac)2 molecular coordination crystal — closest to "
-                         "target chemistry; use deposited cell as reference"),
+                         "target chemistry; use deposited cell as reference. "
+                         "COD 4316509 at 190 K: COD has no room-temperature "
+                         "determination, so this runs at 190 K"),
 ]
 
 

@@ -122,6 +122,10 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
     out_dir.mkdir(parents=True, exist_ok=True)
     md_kwargs = dict(md_kwargs or {})
     seed = md_kwargs.pop("seed", seed)
+    # Simulate at the temperature the reference was MEASURED at, not a
+    # hardcoded 300 K -- otherwise the comparison carries a thermal
+    # expansion offset that has nothing to do with the model.
+    temperature = md_kwargs.pop("T", entry.temperature_K)
 
     report = {"model": model, "structure": entry.name, "guard": None,
               "relax_converged": None, "relax_cell_err_pct": None,
@@ -201,11 +205,12 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
     else:
         report["relax_converged"] = r.converged
         _score("relax", r.cell_parameters)
-        out = md(r, model, ensemble="NPT", T=300.0, P=0.0, steps=md_steps,
+        out = md(r, model, ensemble="NPT", T=temperature, P=0.0, steps=md_steps,
                  name=f"val-{model}-{entry.name}", seed=seed, **md_kwargs)
         # str(), not Path: this goes straight into JSON. Recorded so a row
         # can be traced to the provenance.json that carries the full
         # parameter set (same pattern as ExpansionResult.run_dirs).
+        report["temperature_K"] = temperature
         report["run_dir"] = str(getattr(out, "run_dir", None)
                                 and out.run_dir.path)
         if isinstance(out, Trajectory):

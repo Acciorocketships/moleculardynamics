@@ -26,7 +26,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="xtal")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("info", help="available models and versions")
+    p_info = sub.add_parser("info", help="available models and versions")
+    p_info.add_argument("--verify", action="store_true",
+                        help="actually construct each available calculator. Downloads weights and is slow, but it is the only check that catches a factory whose package imports while its API has moved.")
 
     p_relax = sub.add_parser("relax", help="variable-cell geometry optimization")
     p_relax.add_argument("structure")
@@ -168,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
             spec = MODELS[name]
             status = (f"available ({model_version(name)})" if name in avail
                       else "not installed")
+            if getattr(args, "verify", False) and name in avail:
+                from .models import verify_model
+                err = verify_model(name)
+                status += "  [factory OK]" if not err else f"  [FACTORY BROKEN: {err[:70]}]"
             print(f"{name:12s} cutoff={spec.cutoff:.1f} Å "
                   f"dispersion={spec.dispersion:9s} {status}")
         return 0

@@ -79,60 +79,82 @@ def test_merge_scorecard(tmp_path):
 
 # -- known defect: an uninstalled model used to abort the whole batch -------
 #
-# chgnet is a real entry in models.MODELS (so get_spec/model_version work
-# fine on it -- they're pure registry lookups) but the chgnet package itself
-# is not installed in this environment, only ase/numpy/spglib/pymatgen are.
-# That means get_calculator("chgnet") -- reached from inside relax(), deep
-# inside validate_structure() -- is the thing that actually raises
-# ModuleNotFoundError, not the reference lookup or the registry lookup.
-# Confirmed unavailable, not just "assumed": tests/conftest.py and this
-# module never import chgnet either, so nothing else could be masking it.
-def test_chgnet_is_not_installed_in_this_environment():
+# These tests used to key off chgnet being absent from the environment, and
+# broke the moment chgnet was installed (2026-08-26) -- the third time a test
+# in this project encoded the ABSENCE of something as a fixture, after tests
+# that depended on NPT being unimplemented and on reference CIFs being
+# uncurated. Each time the test passed for the right reason until the world
+# changed underneath it, then silently started testing something else.
+#
+# Now the unavailable model is synthetic: a registry entry whose `requires`
+# names a module that cannot exist, so the ModuleNotFoundError is guaranteed
+# and comes from the same place a real missing package would raise it --
+# inside get_calculator(), reached from relax(), deep inside
+# validate_structure().
+UNINSTALLABLE = "test-model-that-cannot-exist"
+
+
+@pytest.fixture
+def uninstalled_model(monkeypatch):
+    from xtal import models as _m
+    spec = _m.ModelSpec(
+        name=UNINSTALLABLE, cutoff=5.0, dispersion="none",
+        requires="a_module_that_will_never_be_installed_xyzzy",
+        make=lambda device, dtype: __import__(
+            "a_module_that_will_never_be_installed_xyzzy"),
+        distribution="a-distribution-that-does-not-exist",
+    )
+    monkeypatch.setitem(_m.MODELS, UNINSTALLABLE, spec)
+    return UNINSTALLABLE
+
+
+def test_the_synthetic_uninstalled_model_really_is_unimportable(uninstalled_model):
     import importlib.util
-    assert importlib.util.find_spec("chgnet") is None
+    from xtal.models import get_spec
+    assert importlib.util.find_spec(get_spec(uninstalled_model).requires) is None
 
 
-def test_validate_structure_records_unavailable_model_without_raising(tmp_path):
+def test_validate_structure_records_unavailable_model_without_raising(tmp_path, uninstalled_model):
     entry = next(e for e in REFERENCES if e.name == "cu_test")
-    report = validate_structure("chgnet", entry, md_steps=50,
+    report = validate_structure(uninstalled_model, entry, md_steps=50,
                                 out_dir=tmp_path / "scorecard")
-    assert report["model"] == "chgnet"
+    assert report["model"] == uninstalled_model
     assert report["md_status"] == "unavailable"
     assert report["relax_converged"] is None
     assert report["relax_cell_err_pct"] is None
     assert report["md_cell_err_pct"] is None
-    p = tmp_path / "scorecard" / "chgnet__cu_test.json"
+    p = tmp_path / "scorecard" / f"{uninstalled_model}__cu_test.json"
     assert p.exists()
     assert json.loads(p.read_text())["md_status"] == "unavailable"
 
 
-def test_run_validation_does_not_abort_on_leading_unavailable_model(tmp_path):
+def test_run_validation_does_not_abort_on_leading_unavailable_model(tmp_path, uninstalled_model):
     """The exact defect: run_validation(["emt", "chgnet"]) used to raise
     ModuleNotFoundError and never even return, so nothing later in the
     --models list ran. Reproduced here with the uninstalled model listed
     FIRST (worst case: the old code died before touching the second entry
     at all) -- the fix must still reach and run emt afterward."""
-    reports = run_validation(["chgnet", "emt"], tag="test",
+    reports = run_validation([uninstalled_model, "emt"], tag="test",
                              out_dir=tmp_path / "scorecard", md_steps=50)
     assert len(reports) == 2
     by_model = {r["model"]: r for r in reports}
-    assert by_model["chgnet"]["md_status"] == "unavailable"
+    assert by_model[uninstalled_model]["md_status"] == "unavailable"
     # emt actually ran (relax + md attempted), not skipped like chgnet --
     # whether it completed cleanly or a guard tripped along the way is
     # irrelevant to this defect; either outcome proves the batch continued.
     assert by_model["emt"]["md_status"] in ("completed", "failed")
     out_dir = tmp_path / "scorecard"
-    assert (out_dir / "chgnet__cu_test.json").exists()
+    assert (out_dir / f"{uninstalled_model}__cu_test.json").exists()
     assert (out_dir / "emt__cu_test.json").exists()
 
 
-def test_merge_scorecard_renders_unavailable_row_without_crashing(tmp_path):
+def test_merge_scorecard_renders_unavailable_row_without_crashing(tmp_path, uninstalled_model):
     entry = next(e for e in REFERENCES if e.name == "cu_test")
-    report = validate_structure("chgnet", entry, md_steps=50,
+    report = validate_structure(uninstalled_model, entry, md_steps=50,
                                 out_dir=tmp_path / "scorecard")
-    table = merge_scorecard([tmp_path / "scorecard" / "chgnet__cu_test.json"],
+    table = merge_scorecard([tmp_path / "scorecard" / f"{uninstalled_model}__cu_test.json"],
                             out_path=tmp_path / "scorecard.md")
-    assert "chgnet" in table
+    assert uninstalled_model in table
     assert "unavailable" in table
     assert (tmp_path / "scorecard.md").exists()
 
@@ -181,7 +203,7 @@ def test_run_validation_records_missing_reference_without_raising(tmp_path, no_c
         assert (tmp_path / "scorecard" / f"emt__{r['structure']}.json").exists()
 
 
-def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path, no_cifs):
+def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path, no_cifs, uninstalled_model):
     """A caller must be able to tell "go curate a CIF" apart from "go pip
     install a package" from the status string alone -- they are different
     problems with different fixes, so "missing_reference" must not collapse
@@ -190,7 +212,7 @@ def test_missing_reference_and_unavailable_model_are_distinguishable(tmp_path, n
     missing_ref = validate_structure("emt", entry, md_steps=50,
                                      out_dir=tmp_path / "scorecard")
     cu_test = next(e for e in REFERENCES if e.name == "cu_test")  # builtin
-    unavailable = validate_structure("chgnet", cu_test, md_steps=50,
+    unavailable = validate_structure(uninstalled_model, cu_test, md_steps=50,
                                      out_dir=tmp_path / "scorecard")
     assert missing_ref["md_status"] == "missing_reference"
     assert unavailable["md_status"] == "unavailable"

@@ -68,9 +68,18 @@ def _make_chgnet(device: str, dtype: str):
 
 
 def _make_orb(device: str, dtype: str):
+    # NOTE: the calculator lives under .inference. as of orb-models 0.7.0, and
+    # the checkpoint entry point is orb_v3_conservative_20_omat -- the variant
+    # MOFSimBench benchmarks. The previous import path
+    # (orb_models.forcefield.calculator) and factory name (pretrained.orb_v3)
+    # never existed in a released version; this factory had never been
+    # executed, which is exactly how it stayed broken.
     from orb_models.forcefield import pretrained
-    from orb_models.forcefield.calculator import ORBCalculator
-    return ORBCalculator(pretrained.orb_v3(device=device), device=device)
+    from orb_models.forcefield.inference.calculator import ORBCalculator
+    # The pretrained entry point returns (model, atoms_adapter); ORBCalculator
+    # requires both.
+    model, adapter = pretrained.orb_v3_conservative_20_omat(device=device)
+    return ORBCalculator(model, adapter, device=device)
 
 
 def _make_mattersim(device: str, dtype: str):
@@ -109,6 +118,24 @@ def get_spec(name: str) -> ModelSpec:
         return MODELS[name]
     except KeyError:
         raise UnknownModelError(f"unknown model {name!r}; known: {sorted(MODELS)}") from None
+
+
+def verify_model(name: str, *, device: str = "cpu", dtype: str = "float32") -> str:
+    """Actually construct the calculator. Returns "" on success, else the error.
+
+    available_models() only checks that the package IMPORTS. That is not the
+    same as the factory working: orb-v3 was reported available for the whole
+    life of this project while `_make_orb` referenced an import path and a
+    factory name that never existed in any released orb-models -- because no
+    test and no code path had ever executed a real factory. This is the check
+    that would have caught it. It is separate from available_models() because
+    constructing a calculator downloads model weights and takes real time.
+    """
+    try:
+        get_calculator(name, device=device, dtype=dtype)
+        return ""
+    except Exception as exc:                      # noqa: BLE001 -- report anything
+        return f"{type(exc).__name__}: {exc}"
 
 
 def available_models() -> list[str]:

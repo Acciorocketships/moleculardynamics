@@ -88,8 +88,13 @@ REFERENCES: list[ReferenceEntry] = [
                    tags=frozenset({"full"}),
                    notes="negative alpha along a — a sign test, not just magnitude"),
     ReferenceEntry("mof5", "cod", None, tolerance_pct=4.0,
-                   tags=frozenset({"full"}),
-                   notes="IRMOF-1; negative thermal expansion; metal-organic"),
+                   tags=frozenset({"full"}), temperature_K=280.0,
+                   notes="IRMOF-1/MOF-5; negative thermal expansion; metal-organic. "
+                         "COD 1516287 at 280 K, 424 atoms, cubic Fm-3m a=25.825 A -- "
+                         "large enough that no supercell is needed at a 6 A cutoff. "
+                         "COD 1516287-1516294 is a 120-500 K series: a shrinks "
+                         "25.8825 -> 25.7555 A as T rises, so the SIGN of the "
+                         "expansion is itself a discriminating test."),
     ReferenceEntry("cu_acac2", "cod", None, tags=frozenset({"smoke", "full"}),
                    temperature_K=190.0,
                    notes="Cu(acac)2 molecular coordination crystal — closest to "

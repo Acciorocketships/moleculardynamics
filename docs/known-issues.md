@@ -4,15 +4,36 @@ Findings raised during development and deliberately deferred. Every one was
 verified by measurement, not speculation. Nothing here blocks ordinary use of
 the Python API; read §1 before quoting any number from this tool.
 
-Last updated 2026-08-16, after the whole-branch review.
+Last updated 2026-08-26, after the first tier-3 validation with a real MLIP.
 
 ## 1. Read this before trusting a number
 
-**Nothing has been validated against experiment, and no ML potential has ever
-run through this code.** All 195 tests use ASE's built-in EMT calculator or
-synthetic data. The four MLIP factories (`mace-mp`, `chgnet`, `orb-v3`,
-`mattersim`) have never been executed even once. No reference CIFs are curated,
-so `xtal validate --set smoke` reports `missing_reference` for every entry.
+**MACE-MP alone cannot hold a molecular crystal at temperature.** Verified
+2026-08-26: urea and Cu(acac)2 both come apart under NPT, expanding ~25% in
+volume along the van der Waals direction until the volume guard stops them.
+With D3 dispersion both hold. **For molecular or metal-organic work, pass
+`d3=True`** — it is not optional. See `docs/validation-2026-08.md`.
+
+**A 0 K relaxation tells you nothing about finite-temperature stability.**
+Every relaxation matched experiment to under 1%, including both structures
+that then disintegrated. urea relaxed to 0.42% and came apart 0.4 ps later.
+Never treat a good relaxation as validation.
+
+**Validation coverage is one model and three structures.** `mace-mp` only;
+`chgnet`, `orb-v3` and `mattersim` have never run, and MOFSimBench rates
+orb-v3 and MatterSim *above* MACE-MP on metal-organic frameworks — so the
+failures above are a MACE-MP result, not an MLIP result. `quartz`,
+`naphthalene`, `calcite` and `mof5` remain uncurated; **no MOF has been
+tested**. Thermal expansion has never been run with a real MLIP.
+
+**Runs to date are short** — 800 production steps ≈ 0.8 ps. Enough to tell a
+crystal that holds from one that does not; not enough for converged
+finite-temperature averages.
+
+**Apple GPU (MPS) does not work** with `mace-torch` 0.3.16: its checkpoint
+holds float64 tensors and it loads directly to the target device. Upstream
+issue. Use CPU; float32 is 1.75x faster than float64 with indistinguishable
+NVE energy conservation (measured).
 
 **Thermal expansion α uncertainties are understated by roughly 3×.** For a cubic
 crystal α_a = α_b = α_c exactly by symmetry; three of four test runs violated

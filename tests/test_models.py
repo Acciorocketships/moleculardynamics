@@ -99,3 +99,21 @@ def test_every_model_records_a_checkpoint_identifier():
     for name in MODELS:
         assert get_spec(name).checkpoint, name
     assert get_spec("mace-mp").checkpoint == "medium"
+
+
+# -- found by running a real MLIP on a real structure: torch-dftd defaults to
+# a 95 bohr (50 A) dispersion cutoff. On a 696-atom Cu(acac)2 supercell that
+# made D3 cost 83 s/eval against MACE-MP's own 4.6 s -- 18x the model it
+# corrects -- turning a 2-hour NPT run into 24 hours, for a truncation error
+# ~200x below the model's own accuracy. The cutoff is now a parameter with a
+# measured default. Pure metadata test: no ML package needed.
+def test_d3_cutoff_is_exposed_with_a_sane_default():
+    import inspect
+    sig = inspect.signature(get_calculator)
+    assert "d3_cutoff" in sig.parameters
+    assert "d3_cnthr" in sig.parameters
+    # 40 bohr = 21.2 A. Anything near torch-dftd's 95 bohr default would
+    # reintroduce the 14x slowdown this parameter exists to avoid.
+    assert sig.parameters["d3_cutoff"].default == 40.0
+    assert sig.parameters["d3_cnthr"].default == 25.0
+    assert sig.parameters["d3_cutoff"].default < 95.0

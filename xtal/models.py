@@ -126,7 +126,8 @@ def model_version(name: str) -> str:
 
 
 def get_calculator(name: str, *, device: str = "cpu", dtype: str = "float64",
-                   d3: bool = False):
+                   d3: bool = False, d3_cutoff: float = 40.0,
+                   d3_cnthr: float = 25.0):
     spec = get_spec(name)
     if d3 and spec.dispersion == "built-in":
         raise DispersionError(
@@ -136,5 +137,21 @@ def get_calculator(name: str, *, device: str = "cpu", dtype: str = "float64",
     if d3:
         from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
         from ase.calculators.mixing import SumCalculator
-        calc = SumCalculator([calc, TorchDFTD3Calculator(device=device, damping="bj")])
+        from ase.units import Bohr
+        # torch-dftd defaults to a 95 bohr (50 A) dispersion cutoff. Measured on
+        # a 696-atom Cu(acac)2 supercell, that costs 43.7 s/eval -- 13x MACE-MP
+        # itself, turning a 2-hour NPT run into 29 hours. Dispersion is an r^-6
+        # interaction and is long converged well before 50 A:
+        #
+        #   cutoff   E_disp        s/eval   error vs 50 A
+        #   50.3 A   -48.99008 eV   43.70   --
+        #   21.2 A   -48.89607 eV    0.94   +0.135 meV/atom
+        #   15.9 A   -48.74653 eV    0.38   +0.350 meV/atom
+        #
+        # 21.2 A is 46x faster for a truncation error ~200x below MACE-MP's own
+        # ~20-33 meV/atom accuracy on MOF-like systems -- far under the noise
+        # floor of the model it corrects. Override for a convergence study.
+        calc = SumCalculator([calc, TorchDFTD3Calculator(
+            device=device, damping="bj",
+            cutoff=d3_cutoff * Bohr, cnthr=d3_cnthr * Bohr)])
     return calc

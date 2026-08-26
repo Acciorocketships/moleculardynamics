@@ -16,9 +16,23 @@ or synthetic data.
 | urea | H-bonded molecular | 0.42% | **failed** — volume_drift, +25% |
 | Cu(acac)₂ | metal-organic | 0.40% | **failed** — volume_drift, +25% |
 | urea **+ D3** | H-bonded molecular | 0.51% | **+1.8% / −2.9% — passed** |
+| Cu(acac)₂ **+ D3** | metal-organic | 0.017% | **+11.5% b, −5.6° β — WRONG, no guard fired** |
 
-**MACE-MP alone cannot hold a molecular crystal at temperature. With D3
-dispersion it can.** For metal-organic work, `d3=True` is not optional.
+**MACE-MP alone cannot hold a molecular crystal at temperature. D3 dispersion
+is necessary but NOT sufficient.** It rescues urea; it does not rescue
+Cu(acac)₂, where it fixes the volumetric collapse while leaving the packing
+badly distorted.
+
+**The Cu(acac)₂ + D3 run is the most important result here.** It completed with
+no guard trip, tidy error bars and a full provenance record — and b is 11.5%
+off, β 5.6° off. Volume moved only +5.1% (under the 25% threshold), β = 86.7°
+sits inside the skew window, and Cu kept its ligands so the coordination guard
+stayed silent. The molecules are intact; the crystal packing is wrong. Every
+physicality check passed on a badly wrong answer.
+
+Only the scorecard's `tolerance_pct` check caught it — and that requires an
+experimental reference. Running `md()` on a novel structure, which is the point
+of the tool, gives you this result with no warning.
 
 ## The finding that matters
 

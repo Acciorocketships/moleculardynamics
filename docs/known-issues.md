@@ -11,8 +11,16 @@ Last updated 2026-08-26, after the first tier-3 validation with a real MLIP.
 **MACE-MP alone cannot hold a molecular crystal at temperature.** Verified
 2026-08-26: urea and Cu(acac)2 both come apart under NPT, expanding ~25% in
 volume along the van der Waals direction until the volume guard stops them.
-With D3 dispersion both hold. **For molecular or metal-organic work, pass
-`d3=True`** — it is not optional. See `docs/validation-2026-08.md`.
+**D3 dispersion is necessary but not sufficient**: it rescues urea (2.9% max
+error) but not Cu(acac)2, which completed with NO guard trip while landing
++11.5% on b and -5.6 deg on beta. Pass `d3=True` for molecular or metal-organic
+work -- it is not optional -- but do not treat a completed run as a correct one.
+See `docs/validation-2026-08.md`.
+
+**A completed run is not a correct run.** Cu(acac)2 + D3 finished all 800
+production steps with every guard silent and produced a cell 11.5% wrong. The
+guards catch structures coming apart; they do not check whether the answer is
+right. Compare against a reference, or treat the number as unvalidated.
 
 **A 0 K relaxation tells you nothing about finite-temperature stability.**
 Every relaxation matched experiment to under 1%, including both structures

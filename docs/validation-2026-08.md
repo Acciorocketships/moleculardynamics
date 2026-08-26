@@ -1,0 +1,140 @@
+# Tier-3 validation: first real physics
+
+Date: 2026-08-25/26. Machine: Apple M1 Pro, 16 GB, CPU only.
+Model: **MACE-MP-0** (`mace-torch` 0.3.16, checkpoint `medium`, 42 MB).
+Package: `xtal` at commit `6a526a5`, 197 tests passing.
+
+This records the first time a machine-learned interatomic potential was run
+through this engine. Everything before it used ASE's analytic EMT calculator
+or synthetic data.
+
+## Headline
+
+| Structure | Type | Relax vs experiment | NPT at its measured T |
+|---|---|---|---|
+| MgO | ionic | +0.99% | **+1.48% — passed** |
+| urea | H-bonded molecular | 0.42% | **failed** — volume_drift, +25% |
+| Cu(acac)₂ | metal-organic | 0.40% | **failed** — volume_drift, +25% |
+| urea **+ D3** | H-bonded molecular | 0.51% | **+1.8% / −2.9% — passed** |
+
+**MACE-MP alone cannot hold a molecular crystal at temperature. With D3
+dispersion it can.** For metal-organic work, `d3=True` is not optional.
+
+## The finding that matters
+
+Both molecular crystals failed the same way, and the direction is diagnostic.
+
+*urea* (P-4̄2₁m, H-bonded chains along **c**): the **a**-axis — *between* the
+chains, held by van der Waals — expanded 14% while the chain axis contracted
+3%. Volume rose monotonically 1.000 → 1.250 with pressure sliding one way
+from +0.52 to −0.52 GPa.
+
+*Cu(acac)₂* (P2₁/c, stacked molecular layers): the **b**-axis — the 4.688 Å
+direction *between* layers — grew 12.6%, the largest of the three. Same
+monotonic volume climb, same one-way pressure.
+
+In both cases the failing direction is the one held by dispersion, not by
+covalent or ionic bonding. MACE-MP is trained on MPtrj — 1.6M structures, all
+inorganic crystalline, no molecular or hydrogen-bonded data — at the PBE level,
+which has essentially no van der Waals attraction. This is the documented
+weakness of inorganic-trained foundation models, reproduced from first
+principles by the tool.
+
+### The A/B that confirms it
+
+Same structure, same temperature, same seed, same step budget. Only `d3` changed.
+
+| | without D3 | with D3 |
+|---|---|---|
+| NPT outcome | failed at step 568 | completed 1000 steps |
+| V/V₀ trace | 1.000→1.015→1.057→1.115→1.172→1.219→**1.250** | 1.000→0.988→1.023→1.038→1.000→**0.967** |
+| pressure | −0.52 GPa, one-way | ±0.6 GPa, changes sign |
+
+The proof is not that it survived — it is that the volume **oscillates around
+1.0 instead of climbing**, and the pressure changes sign. That is a crystal in
+equilibrium with a barostat, not one coming apart. D3 adds 59 meV/atom of
+binding to urea.
+
+## Why 0 K relaxation proves nothing
+
+Every relaxation matched experiment to better than 1%, including both
+structures that then disintegrated at temperature. urea relaxed to 0.42% and
+came apart 0.4 ps later.
+
+**A 0 K relaxation cannot tell you whether a model can hold a structure
+together.** Only the finite-temperature run can, and only the volume guard
+stopped the harness from averaging over an expanding crystal and reporting a
+confident, meaningless lattice parameter.
+
+## MgO in detail — the passing case
+
+3×3×3 supercell (216 atoms), 800 production steps at 297.15 K, float32.
+
+| | value | vs experiment (4.212 Å) |
+|---|---|---|
+| a | 4.2744 ± 0.0058 Å | +1.48% |
+| b | 4.2709 ± 0.0050 Å | +1.40% |
+| c | 4.2723 ± 0.0032 Å | +1.43% |
+| mean T | 295.3 ± 7.8 K | target 297.15 ✓ |
+| density | 3.432 g/cm³ | exp 3.58 |
+
+The flexible cell **stayed cubic** — a, b, c agree to 0.008 Å, inside the error
+bars, with all six cell degrees of freedom free. Nothing enforced that; a
+broken cell transform or mistuned barostat would show up here as spurious
+anisotropy.
+
+Thermal expansion is real: 4.2535 Å at 0 K → 4.2724 Å at 297 K, i.e. linear
+α ≈ 1.5×10⁻⁵ K⁻¹ against an experimental ~1.04×10⁻⁵. Right order, mildly
+overestimated — which is also why the error grows from +0.99% at 0 K to +1.43%
+at temperature.
+
+## Precision policy, now measured
+
+Spec §6 permits float32 for throughput if it passes an NVE energy-conservation
+check. It does, decisively — same 300-step NVE, MgO 216 atoms:
+
+| | drift (meV/atom) | oscillation spread | mean T | wall |
+|---|---|---|---|---|
+| float64 | 0.0055 | 0.0138 | 247.9 K | 864 s |
+| float32 | 0.0054 | 0.0141 | 247.9 K | **494 s** |
+
+Indistinguishable conservation, temperature identical to 0.1 K, **1.75×
+faster**. Use float32 for MD, float64 for relaxation (tight force convergence).
+
+Throughput, 216-atom cell, CPU: 3.93 s/eval float64, 1.70 s float32.
+
+**Apple GPU (MPS) is unusable** with `mace-torch` 0.3.16: the checkpoint holds
+float64 tensors and MACE loads directly to the target device, so
+`torch.load(map_location="mps")` fails inside `mace/calculators/mace.py:226`.
+Upstream, not ours.
+
+## Caveats
+
+- **Runs are short.** 800 production steps ≈ 0.8 ps. Enough to distinguish a
+  crystal that holds from one that does not; not enough for converged
+  finite-temperature averages.
+- **Relaxations did not converge** for urea and Cu(acac)₂ — both hit their step
+  cap (`converged=False`, reported honestly). Molecular crystals have soft
+  librational modes that gradient optimisers grind on.
+- **Relaxation is athermal.** Comparing a 0 K relaxed cell against a crystal
+  measured at 296 K understates the model's overestimate by roughly the thermal
+  expansion — for MgO, ~0.3% linear.
+- **urea+D3 breaks tetragonal symmetry**: a−b = 0.043 Å over the second half,
+  where P-4̄2₁m requires a = b exactly. Small but systematic. Unresolved
+  whether that is the short trajectory or the model.
+- **One model, three structures.** `chgnet`, `orb-v3`, `mattersim` have never
+  run. MOFSimBench rates orb-v3 and MatterSim *above* MACE-MP on metal-organic
+  frameworks, so these failures are a MACE-MP result, not an MLIP result.
+- **No MOF tested.** `mof5` remains uncurated, and MOFs are central to the
+  target chemistry.
+- **Thermal expansion** (spec §15 criterion 3) never run with a real MLIP.
+
+## What the engine got right
+
+Working correctly under real physics, verified rather than assumed: flexible-cell
+NPT preserving cubic symmetry unaided; guards catching both molecular-crystal
+failures at exactly the threshold and writing the offending frame; block-averaged
+error bars from 640 correlated samples; full provenance including the truthful
+`dtype` record; per-reference temperatures; and the D3 composition — built in
+Task 4 and never executed until now — answering a real scientific question
+cleanly on first use.

@@ -44,6 +44,7 @@ absolute references. Nothing in the code enforces this.
 | `dynamics.py` | `md()` re-wraps positions at entry, so a chained restart loses unwrapping across the seam. Matters for cross-segment MSD — which sub-project 4 (transport) is specified to consume. |
 | `dynamics.py` | An entry-check `RunFailure` has `run_dir=None` while the README says a run directory is always created. |
 | `dynamics.py` | A walltime stop before the first sampled frame gives `n_frames == 0`; `last_atoms()` then raises `IndexError` and `density()`/`export()` fail. A walltime stop during warmup returns `(nan, nan)` while `summary` says `completed`. |
+| `dynamics.py` | Scalars are buffered at `flush_every=1000` rows, so a 1000-step run writes nothing to `scalars.csv` until it ends. With EMT that is seconds; with an MLIP at ~7 s/step it is two hours of no progress visibility, and `frames.traj` (which flushes per write) is the only way to watch a run. The buffer should scale with step cost or flush on a time interval, not a row count. |
 | `structure.py` | `ensure_min_image` returns the input object when the cell is already large enough but a fresh object otherwise — aliasing inconsistency for direct callers. |
 | `guards.py` | `_mode` treats any unrecognised mode string as `fail`. Fails safe, but silently ignores the caller's intent. |
 | `guards.py` | `_ref_coord` is keyed by index into the reference structure and compared against indices in the current one; unreachable at fixed composition, but the `current is None` branch exists precisely because composition can change. |

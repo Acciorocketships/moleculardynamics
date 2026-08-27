@@ -20,8 +20,14 @@ def test_registry_entries_have_cutoffs():
         assert get_spec(name).cutoff > 0
 
 
-def test_d3_refused_on_builtin_dispersion():
-    register(ModelSpec(name="fake-d3", cutoff=5.0, dispersion="built-in",
+# These three tests used to call register() directly on the module-level MODELS
+# dict with no teardown, permanently leaking synthetic entries ("fake-d3",
+# "fake-uninstalled", "fake-fails-on-make") into every later test in the
+# session. Nothing broke only because file ordering happened to be favourable.
+# monkeypatch.setitem reverts automatically.
+
+def test_d3_refused_on_builtin_dispersion(monkeypatch):
+    monkeypatch.setitem(MODELS, "fake-d3", ModelSpec(name="fake-d3", cutoff=5.0, dispersion="built-in",
                        requires="ase", make=lambda device, dtype: None,
                        distribution="ase"))
     with pytest.raises(DispersionError):
@@ -43,8 +49,8 @@ def test_all_registered_models_have_distribution():
             "either explicit or inherited from requires")
 
 
-def test_model_version_returns_unknown_for_uninstalled_model():
-    register(ModelSpec(name="fake-uninstalled", cutoff=5.0, dispersion="none",
+def test_model_version_returns_unknown_for_uninstalled_model(monkeypatch):
+    monkeypatch.setitem(MODELS, "fake-uninstalled", ModelSpec(name="fake-uninstalled", cutoff=5.0, dispersion="none",
                        requires="this_package_does_not_exist",
                        make=lambda device, dtype: None,
                        distribution="this-package-does-not-exist"))
@@ -53,9 +59,9 @@ def test_model_version_returns_unknown_for_uninstalled_model():
     assert isinstance(result, str)
 
 
-def test_d3_check_runs_before_make():
+def test_d3_check_runs_before_make(monkeypatch):
     """D3 guard must refusal before calling make(), not after."""
-    register(ModelSpec(name="fake-fails-on-make", cutoff=5.0, dispersion="built-in",
+    monkeypatch.setitem(MODELS, "fake-fails-on-make", ModelSpec(name="fake-fails-on-make", cutoff=5.0, dispersion="built-in",
                        requires="ase",
                        make=lambda device, dtype: (_ for _ in ()).throw(
                            RuntimeError("make must not run")),

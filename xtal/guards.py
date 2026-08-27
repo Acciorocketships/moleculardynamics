@@ -125,6 +125,13 @@ class GuardConfig:
 class GuardEngine:
     def __init__(self, config: GuardConfig, *, cutoff: float,
                  temperature_K: float, atoms0: Atoms):
+        bad = {g: m for g, m in (config.modes or {}).items()
+               if m not in self.VALID_MODES}
+        if bad:
+            raise ValueError(
+                f"unknown guard mode(s) {bad}; valid modes are "
+                f"{list(self.VALID_MODES)}. A typo here used to fall through "
+                f"to 'fail' silently, doing the opposite of a requested 'off'.")
         self.cfg = config
         self.cutoff = cutoff
         self.warnings: list[str] = []
@@ -170,6 +177,11 @@ class GuardEngine:
         self._last_coord_step: Optional[int] = None
 
     # -- helpers ------------------------------------------------------------
+    #: The only mode strings a guard accepts. Anything else used to be
+    #: silently treated as "fail" -- safe, but it meant a typo like
+    #: modes={"com_drift": "of"} quietly did the opposite of what was asked.
+    VALID_MODES = ("fail", "warn", "off")
+
     def _mode(self, guard: str) -> str:
         return self.cfg.mode_of(guard)
 

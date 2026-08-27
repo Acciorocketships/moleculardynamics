@@ -45,9 +45,17 @@ def block_average(x: np.ndarray) -> tuple[float, float]:
     error of the mean over 400 realizations is ~4.6x naive at all these
     lengths -- so the estimator approaches the right answer from below and
     each new blocking level recovers more of the correlation. Losing the
-    floor on the fallback costs nothing on genuinely uncorrelated data
-    (white noise gives 1.06-1.10 in the same band, because the plateau IS
-    detected there and the fallback never runs).
+    floor on the fallback costs a small, deliberately conservative amount on
+    genuinely uncorrelated data: white noise gives mean 1.09, p95 1.28, and an
+    observed max of 1.60 over 400 seeds in the 32-63 band.
+
+    NOTE the mechanism, because an earlier version of this docstring got it
+    wrong: for 32 <= L <= 63 exactly ONE level clears the 32-block floor, so
+    `len(eligible) < 2` short-circuits and the plateau branch is structurally
+    UNREACHABLE there -- the fallback always runs. It is not that the plateau
+    is detected and the fallback is skipped. The cost above is therefore paid
+    on every series in that band, and it is the price of not reporting the
+    plain naive error (1.0000, bit-identical) as this function once did.
     """
     x = np.asarray(x, dtype=float)
     mean = float(x.mean())

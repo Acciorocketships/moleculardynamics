@@ -452,3 +452,17 @@ def test_cell_shape_is_unarmed_until_a_reference_is_set(cu):
            "com_speed": 0.0, "alpha": al, "beta": be, "gamma": ga,
            "a": a * 2.0, "b": b, "c": c}          # 100% change
     assert eng.check_scalars(1, row) is None
+
+
+def test_unknown_guard_mode_is_rejected_not_silently_treated_as_fail(cu):
+    """A typo like "of" instead of "off" used to fall through to fail mode --
+    safe, but the exact opposite of what the caller asked for, with no signal."""
+    with pytest.raises(ValueError, match="unknown guard mode"):
+        GuardEngine(GuardConfig(modes={"com_drift": "of"}),
+                    cutoff=1.0, temperature_K=300.0, atoms0=cu)
+
+
+def test_valid_guard_modes_are_accepted(cu):
+    for mode in ("fail", "warn", "off"):
+        GuardEngine(GuardConfig(modes={"com_drift": mode}),
+                    cutoff=1.0, temperature_K=300.0, atoms0=cu)

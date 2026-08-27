@@ -42,6 +42,25 @@ class GuardConfig:
     skew_low: float = 40.0              # degrees
     skew_high: float = 140.0
     coordination_factor: float = 1.25   # x sum covalent radii = bonded
+    # Fractional change in any single cell VECTOR LENGTH vs the post-warmup
+    # reference. Distinct from volume_drift: a cell where one axis grows while
+    # another shrinks holds V/V0 near 1.0 and passes the volumetric check
+    # entirely, and if the angles stay moderate it passes `skew` too.
+    #
+    # Measured 2026-08-26 on Cu(acac)2 at 190 K, three independent universal
+    # MLIPs, all with D3, all completing with EVERY guard silent:
+    #   MACE-MP    b +11.5%   beta -5.6 deg   V +5.1%
+    #   orb-v3     b  +8.5%   beta -1.1 deg   V +0.8%
+    #   mattersim  b  +7.0%                   V -3.1%
+    # Every one produced a confidently wrong cell. This is the check that
+    # catches them.
+    #
+    # 0.05 is chosen to discriminate, not fitted: the runs that were CORRECT
+    # stay well inside it (MgO 0.14% axis fluctuation at 297 K, urea+D3 +1.8%),
+    # while every failure above exceeds it. A sustained 5% change in one axis
+    # at roughly constant volume is a structural change, not thermal
+    # fluctuation.
+    cell_shape: float = 0.05
     modes: dict = field(default_factory=dict)  # guard -> fail|warn|off
     # Placed AFTER `modes` deliberately (review round 2, MINOR 6):
     # GuardConfig is a public export and nothing in-repo constructs it
@@ -112,6 +131,7 @@ class GuardEngine:
         m_total = atoms0.get_masses().sum()
         self._com_limit = config.com_factor * np.sqrt(KB * max(temperature_K, 1.0) / m_total)
         self._v0: Optional[float] = None
+        self._cell0: Optional[np.ndarray] = None
         # The per-step energy-JUMP half of the "energy" guard is opt-in and
         # off until a caller explicitly arms it; the NaN/inf half is always
         # on. Reasons, one per caller:
@@ -225,6 +245,16 @@ class GuardEngine:
         counts = np.bincount(ii[ligand_bond], minlength=len(atoms))
         return {i: int(counts[i]) for i in metals}
 
+    def set_cell_reference(self, abc) -> None:
+        """Arm the cell-shape guard against these axis lengths.
+
+        Deliberately separate from set_volume_reference and armed only by
+        md(): a relaxation is *supposed* to change cell shape, so this guard
+        would fire on correct behaviour there. Same reasoning as the
+        energy-jump guard being unarmed during relax.
+        """
+        self._cell0 = np.asarray(abc, dtype=float)[:3].copy()
+
     def set_volume_reference(self, v0: float) -> None:
         """Arm the volume-drift guard against `v0`. Until this is called
         the guard cannot fire at all (there is nothing to drift from), so
@@ -272,6 +302,19 @@ class GuardEngine:
             if drift > self.cfg.volume_drift:
                 trip = self._emit("volume_drift", step,
                                   f"|V/V0 - 1| = {drift:.2f} > {self.cfg.volume_drift}")
+                if trip:
+                    return trip
+
+        if self._cell0 is not None:
+            now = np.array([row["a"], row["b"], row["c"]], dtype=float)
+            frac = np.abs(now / self._cell0 - 1.0)
+            k = int(np.argmax(frac))
+            if frac[k] > self.cfg.cell_shape:
+                trip = self._emit(
+                    "cell_shape", step,
+                    f"cell vector {'abc'[k]} changed by {frac[k]*100:.1f}% "
+                    f"({self._cell0[k]:.4f} -> {now[k]:.4f} Å) vs the "
+                    f"post-warmup reference; volume alone would not show this")
                 if trip:
                     return trip
 

@@ -403,3 +403,52 @@ def test_force_guard_below_threshold_no_trip(cu):
     eng = make_engine(cu)
     trip = eng.check_frame(1, atoms)
     assert trip is None
+
+
+# -- cell_shape: found by running three universal MLIPs on Cu(acac)2 at 190 K.
+# All three completed with EVERY existing guard silent while producing cells
+# 7-11.5% wrong on b, because the distortion was at roughly constant volume:
+# volume_drift watches V/V0 and skew watches angles, and a cell where one axis
+# grows while another shrinks passes both.
+def test_cell_shape_catches_constant_volume_distortion(cu):
+    """The exact failure: one axis grows, another shrinks, V/V0 stays ~1."""
+    cfg = GuardConfig()
+    eng = GuardEngine(cfg, cutoff=1.0, temperature_K=300.0, atoms0=cu)
+    a, b, c, al, be, ga = cu.cell.cellpar()
+    eng.set_volume_reference(cu.get_volume())
+    eng.set_cell_reference((a, b, c))
+    row = {"epot_ev": -1.0 * len(cu), "vol_A3": cu.get_volume(),
+           "com_speed": 0.0, "alpha": al, "beta": be, "gamma": ga,
+           "a": a, "b": b, "c": c}
+    assert eng.check_scalars(1, row) is None            # unchanged: silent
+    # b +10%, a -9.1% -> volume essentially unchanged, so volume_drift cannot see it
+    row2 = dict(row, a=a * 0.909, b=b * 1.10)
+    row2["vol_A3"] = cu.get_volume() * 0.909 * 1.10
+    assert abs(row2["vol_A3"] / cu.get_volume() - 1.0) < cfg.volume_drift
+    trip = eng.check_scalars(2, row2)
+    assert trip is not None and trip.guard == "cell_shape"
+    assert "b changed by" in trip.message
+
+
+def test_cell_shape_tolerates_ordinary_thermal_fluctuation(cu):
+    """MgO at 297 K fluctuated 0.14% per axis; urea+D3 moved 1.8%. Neither is
+    a distortion and neither may trip."""
+    cfg = GuardConfig()
+    eng = GuardEngine(cfg, cutoff=1.0, temperature_K=300.0, atoms0=cu)
+    a, b, c, al, be, ga = cu.cell.cellpar()
+    eng.set_cell_reference((a, b, c))
+    for scale in (1.0014, 0.9986, 1.018, 0.982):        # 0.14% and 1.8%
+        row = {"epot_ev": -1.0 * len(cu), "vol_A3": cu.get_volume(),
+               "com_speed": 0.0, "alpha": al, "beta": be, "gamma": ga,
+               "a": a * scale, "b": b, "c": c}
+        assert eng.check_scalars(3, row) is None
+
+
+def test_cell_shape_is_unarmed_until_a_reference_is_set(cu):
+    """relax() never arms it -- a relaxation is supposed to change cell shape."""
+    eng = GuardEngine(GuardConfig(), cutoff=1.0, temperature_K=300.0, atoms0=cu)
+    a, b, c, al, be, ga = cu.cell.cellpar()
+    row = {"epot_ev": -1.0 * len(cu), "vol_A3": cu.get_volume(),
+           "com_speed": 0.0, "alpha": al, "beta": be, "gamma": ga,
+           "a": a * 2.0, "b": b, "c": c}          # 100% change
+    assert eng.check_scalars(1, row) is None

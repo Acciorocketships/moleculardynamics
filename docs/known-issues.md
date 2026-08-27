@@ -93,6 +93,13 @@ absolute references. Nothing in the code enforces this.
   copper as 14-coordinate instead of 2. Real structural destruction in an
   all-metal system is still caught by `close_contact`. Documented in
   `guards.py`.
+- **The cell-shape guard assumes a run starts near equilibrium.** It measures
+  deviation from the post-warmup cell, so a structure fed to `md()` while still
+  far from its equilibrium cell will legitimately change shape and trip it.
+  Observed in the project's own test suite: a deliberately strained triclinic
+  fixture (14.4/15.1/15.8 Å at 87/94/97°) relaxed c by 5.0% under NPT and the
+  guard fired correctly. Relax before running MD -- the documented workflow --
+  or loosen `cell_shape` for a deliberately-strained start.
 - **`relax()` writes nothing to disk** — no run directory, no `provenance.json`.
   It returns a `Provenance` object you can inspect or `.write(path)` yourself.
 - **The energy-jump guard is unarmed during relaxation.** An optimiser's energy

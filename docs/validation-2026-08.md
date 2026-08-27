@@ -152,3 +152,77 @@ error bars from 640 correlated samples; full provenance including the truthful
 `dtype` record; per-reference temperatures; and the D3 composition — built in
 Task 4 and never executed until now — answering a real scientific question
 cleanly on first use.
+
+
+---
+
+# Three-model comparison (2026-08-26, later the same day)
+
+`mace-mp`, `orb-v3` and `mattersim` installed and run on the same structures,
+same temperatures, same seed, same step budget, all with D3.
+
+## 0 K relaxation — every model is excellent, and it means nothing
+
+| model + D3 | MgO | urea | Cu(acac)₂ | converged | Cu(acac)₂ time |
+|---|---|---|---|---|---|
+| MACE-MP | — | 0.51% | 0.017% | urea hit the cap | 8.3 min |
+| orb-v3 | — | — | **0.006%** | yes | **1.8 min** |
+| mattersim | 0.024% | 0.137% | 0.020% | yes | 1.9 min |
+
+orb-v3 and mattersim are 4-5x faster than MACE and both converge where MACE
+grinds against the step cap.
+
+## 190 K NPT on Cu(acac)₂ — every model fails, the same way
+
+| model + D3 | a | **b** | c | β | volume | outcome |
+|---|---|---|---|---|---|---|
+| MACE-MP | −2.6% | **+11.5%** | −3.1% | −5.6° | +5.1% | completed, **no guard fired** |
+| orb-v3 | −2.5% | **+8.5%** | −4.8% | −1.1° | +0.8% | completed, **no guard fired** |
+| mattersim | −3.4% | **+9.1%** | −7.3% | −2.7° | −2.2% | min_image trip at step 760 |
+
+Three independently trained potentials, three architectures, and every one
+expands **b** -- the 4.688 Å axis *between* molecular layers -- by 7-11% while
+the other axes contract to compensate. The volume ends up roughly right in
+every case, which is precisely why the volume guard never fired.
+
+**This is not a model-selection problem.** Interlayer packing in a layered
+molecular coordination crystal is a systematic weakness of current universal
+MLIPs. Treat any finite-temperature cell for this class of system as
+unvalidated until checked against experiment.
+
+## The cell-shape guard came from this
+
+`volume_drift` watches V/V0 and `skew` watches angles; a cell where one axis
+grows while another shrinks passes both. Replayed against the three real
+measurements above, `cell_shape` (default 0.05) fires on all three and
+`volume_drift` on none. The threshold discriminates rather than being fitted:
+the runs that were CORRECT stay well inside it (MgO 0.14% axis fluctuation at
+297 K, urea+D3 +1.8%). Armed by `md()` only -- a relaxation is supposed to
+change cell shape.
+
+## Two guard findings from real chemistry
+
+**The coordination guard false-positives on chelating ligands.** mattersim on
+Cu(acac)₂ tripped `coordination 4 -> 5` at step 300 -- on a chelate ring
+**carbon at 2.576 Å** against a 2.600 Å cutoff, 0.024 Å inside, while all four
+donor oxygens sat unchanged at 1.88-1.99 Å. Covalent radii make the Cu-C
+threshold *wider* than Cu-O even though a real Cu-C bond is no longer. Chelate
+ring carbons are geometrically forced near the metal, so they sit just outside
+a threshold thermal motion can cross. Affects acac, en, EDTA, porphyrins and
+MOF carboxylates -- most coordination chemistry.
+
+**The orb-v3 factory had never been executed.** It referenced
+`orb_models.forcefield.calculator` and `pretrained.orb_v3` -- an import path
+and a function name that never existed in any released orb-models.
+`available_models()` reported it available throughout, because that only
+checks the package imports. `xtal info --verify` exists now and constructs
+each calculator for real.
+
+## Environment: a genuine hard conflict, but avoidable
+
+`mace-torch` pins `e3nn==0.4.4`; `mattersim` requires `e3nn>=0.5.0`.
+Unsatisfiable together -- no resolver fixes it. But `orb-models` and `chgnet`
+declare no e3nn and do not import it at runtime, so **mace + orb-v3 + chgnet
+coexist in one environment**. Since orb-v3 outperforms both MACE and mattersim
+here and is 4.6x faster than MACE, the practical answer is orb-v3 as default,
+MACE alongside it, and mattersim only in its own environment if wanted.

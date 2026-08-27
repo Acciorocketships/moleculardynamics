@@ -1,8 +1,29 @@
 import json
+import pytest
 import ase.io
 from ase import Atoms
 from ase.build import bulk
 from xtal.cli import main
+
+
+# A registry entry whose package can never exist. The CLI validate tests used
+# to key off chgnet being absent; installing chgnet (2026-08-26) made them run
+# REAL chgnet MD instead of exercising the unavailable-model path, hanging the
+# suite. Fifth instance in this project of a test encoding the absence of
+# something as a fixture.
+GHOST = "ghost-model-for-cli-tests"
+
+
+@pytest.fixture
+def ghost_model(monkeypatch):
+    from xtal import models as _m
+    monkeypatch.setitem(_m.MODELS, GHOST, _m.ModelSpec(
+        name=GHOST, cutoff=5.0, dispersion="none",
+        requires="a_module_that_will_never_exist_ghost",
+        make=lambda device, dtype: __import__(
+            "a_module_that_will_never_exist_ghost"),
+        distribution="ghost-distribution"))
+    return GHOST
 
 
 def test_public_api_exports():
@@ -19,15 +40,29 @@ def test_info(capsys):
     assert "emt" in out
 
 
-def test_info_lists_uninstalled_models_without_erroring(capsys):
-    """No ML potential packages are installed in this environment (only
-    ase/numpy/spglib/pymatgen) -- `xtal info` must still enumerate every
-    registered model and mark the uninstalled ones, not raise."""
+def test_info_lists_uninstalled_models_without_erroring(capsys, monkeypatch):
+    """`xtal info` must enumerate every registered model and mark the
+    uninstalled ones rather than raising.
+
+    This used to assert "not installed" appears in the output, relying on no
+    ML potential being present. It broke the moment mace/orb/mattersim/chgnet
+    were installed (2026-08-26) -- the FOURTH test in this project to encode
+    the absence of something as a fixture, after tests depending on NPT being
+    unimplemented, on CIFs being uncurated, and on chgnet being absent. The
+    registry entry is now synthetic, so the "not installed" branch is
+    exercised whatever is actually installed.
+    """
+    from xtal import models as _m
+    ghost = _m.ModelSpec(name="ghost-model", cutoff=5.0, dispersion="none",
+                         requires="a_module_that_will_never_exist_qwerty",
+                         make=lambda device, dtype: None,
+                         distribution="ghost-distribution")
+    monkeypatch.setitem(_m.MODELS, "ghost-model", ghost)
     assert main(["info"]) == 0
     out = capsys.readouterr().out
-    assert "not installed" in out
-    # emt is the only model importable in this environment.
-    assert "available" in out
+    assert "ghost-model" in out
+    assert "not installed" in out          # the synthetic one, guaranteed
+    assert "available" in out              # emt at minimum, always importable
 
 
 def test_cli_relax(cu, tmp_path, capsys):
@@ -264,32 +299,32 @@ def test_cli_scorecard(tmp_path, capsys):
     assert "emt" in capsys.readouterr().out
 
 
-def test_cli_validate_continues_past_uninstalled_model(tmp_path, capsys, monkeypatch):
+def test_cli_validate_continues_past_uninstalled_model(tmp_path, capsys, monkeypatch, ghost_model):
     """End-to-end: `xtal validate --models emt,chgnet` must not abort just
     because chgnet isn't installed in this environment -- it should run
     what it can (emt) and record chgnet as unavailable, exiting 0 because
     SOMETHING ran."""
     monkeypatch.chdir(tmp_path)
     out_dir = tmp_path / "scorecard"
-    code = main(["validate", "--models", "emt,chgnet", "--set", "test",
+    code = main(["validate", "--models", f"emt,{ghost_model}", "--set", "test",
                  "--out", str(out_dir), "--md-steps", "50"])
     assert code == 0
     jsons = sorted(out_dir.glob("*.json"))
     names = {p.name for p in jsons}
     assert "emt__cu_test.json" in names
-    assert "chgnet__cu_test.json" in names
-    chgnet_report = json.loads((out_dir / "chgnet__cu_test.json").read_text())
+    assert f"{ghost_model}__cu_test.json" in names
+    chgnet_report = json.loads((out_dir / f"{ghost_model}__cu_test.json").read_text())
     assert chgnet_report["md_status"] == "unavailable"
     out = capsys.readouterr().out
-    assert "emt" in out and "chgnet" in out
+    assert "emt" in out and ghost_model in out
 
 
-def test_cli_validate_all_unavailable_exits_nonzero(tmp_path, monkeypatch):
+def test_cli_validate_all_unavailable_exits_nonzero(tmp_path, monkeypatch, ghost_model):
     """If every requested model is uninstalled, nothing could be run at
     all -- that's the one case `xtal validate` should fail loudly on."""
     monkeypatch.chdir(tmp_path)
     out_dir = tmp_path / "scorecard"
-    code = main(["validate", "--models", "chgnet", "--set", "test",
+    code = main(["validate", "--models", ghost_model, "--set", "test",
                  "--out", str(out_dir), "--md-steps", "50"])
     assert code != 0
 

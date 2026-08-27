@@ -398,6 +398,12 @@ def md(x, model: str, *, ensemble: str = "NPT", T: float = 300.0, P: float = 0.0
 
             logger.stage = 1
             engine.set_volume_reference(atoms.get_volume())
+            # Arm the cell-shape guard here too, and only here: relax() must
+            # not have it (a relaxation is supposed to change cell shape).
+            # Reference is the post-warmup cell, so equilibration from the 0 K
+            # structure is already absorbed and is not counted as distortion.
+            engine.set_cell_reference(
+                logger.user_view(logger.atoms).cell.cellpar())
             # Spec section 9 scopes the per-step |dE| > 0.05 eV/atom trip to
             # PRODUCTION; Langevin warmup's stochastic kicks are not the
             # fixed-timestep conservative dynamics that threshold describes.

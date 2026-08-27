@@ -108,8 +108,15 @@ def test_npt_preserves_axis_identity_on_low_symmetry_cell(tmp_path, monkeypatch)
     input_cellpar = r.atoms.cell.cellpar()
     assert np.allclose(input_cellpar, target_cellpar)  # sanity: cell truly untouched
 
+    # cell_shape off: this fixture is a DELIBERATELY strained triclinic cell
+    # (14.4/15.1/15.8 A at 87/94/97 deg) chosen so an axis swap would be
+    # numerically visible -- it is not an equilibrium structure, so under NPT
+    # it legitimately relaxes (c contracts 5.0%) and the guard correctly fires.
+    # The guard assumes a run starts near equilibrium; this test deliberately
+    # does not. Axis identity is what is under test here, not cell stability.
     t = md(r, "emt", ensemble="NPT", T=300.0, steps=300, warmup_steps=100,
-           sample_interval=100, seed=3, bulk_modulus_guess=140.0)
+           sample_interval=100, seed=3, bulk_modulus_guess=140.0,
+           guard_config=GuardConfig(modes={"cell_shape": "off"}))
     assert t.ok, getattr(t, "message", "")
     prod = t.scalars[t.scalars["stage"] == 1]
     first = prod[0]

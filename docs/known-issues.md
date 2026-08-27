@@ -27,12 +27,22 @@ Every relaxation matched experiment to under 1%, including both structures
 that then disintegrated. urea relaxed to 0.42% and came apart 0.4 ps later.
 Never treat a good relaxation as validation.
 
-**Validation coverage is one model and three structures.** `mace-mp` only;
-`chgnet`, `orb-v3` and `mattersim` have never run, and MOFSimBench rates
-orb-v3 and MatterSim *above* MACE-MP on metal-organic frameworks — so the
-failures above are a MACE-MP result, not an MLIP result. `quartz`,
-`naphthalene`, `calcite` and `mof5` remain uncurated; **no MOF has been
-tested**. Thermal expansion has never been run with a real MLIP.
+**The failure boundary is van der Waals cohesion, not metal-organic
+chemistry.** MOF-5 (3D framework, bonded in every direction) passes at +0.32%
+with orb-v3+D3 at 280 K. Cu(acac)2 (discrete molecules stacked by dispersion)
+fails at 7-11.5% with every model tested. MOF frameworks are within reach;
+molecular coordination crystals are not. This constrains sub-project 2 -- CSP
+on molecular crystals depends on exactly the packing energies these models get
+wrong.
+
+**Validation coverage is four models and four structures.** `mace-mp`, `orb-v3`,
+`mattersim` and `chgnet` have all been run; MgO, urea, Cu(acac)2 and MOF-5 are
+curated and tested. orb-v3 is both the most accurate and the fastest (16x
+chgnet on Cu(acac)2) and is the recommended default. `quartz`, `naphthalene`
+and `calcite` remain uncurated. **Thermal expansion has still never been run
+with a real MLIP** -- COD 1516287-1516294 is a 120-500 K MOF-5 series whose
+NEGATIVE expansion is a sign test, and it is the strongest remaining
+unperformed check.
 
 **Runs to date are short** — 800 production steps ≈ 0.8 ps. Enough to tell a
 crystal that holds from one that does not; not enough for converged

@@ -226,3 +226,52 @@ declare no e3nn and do not import it at runtime, so **mace + orb-v3 + chgnet
 coexist in one environment**. Since orb-v3 outperforms both MACE and mattersim
 here and is 4.6x faster than MACE, the practical answer is orb-v3 as default,
 MACE alongside it, and mattersim only in its own environment if wanted.
+
+
+---
+
+# MOF-5: the first MOF, and it sharpens the failure boundary
+
+orb-v3 + D3, COD 1516287 at its own 280 K, 424 atoms, no supercell needed.
+
+| | value | vs experiment (25.825 Å) |
+|---|---|---|
+| a | 25.9086 ± 0.0102 Å | **+0.324%** |
+| b | 25.8922 ± 0.0071 Å | +0.260% |
+| c | 25.9410 ± 0.0064 Å | +0.449% |
+| α, β, γ | 90.107, 89.995, 89.925° | within 0.11° |
+| mean T | 278.4 ± 2.9 K | target 280 ✓ |
+
+Completed, no guard fired, cubic symmetry preserved to 0.032 Å out of 25.9
+(0.13%). Well inside MOF-5's 4% tolerance. Relaxation was +0.235% in 4.2 min.
+
+## What this changes
+
+Cu(acac)₂ failed with every model at 7-11.5%. MOF-5 passes at 0.32%. Both are
+metal-organic, so "metal-organic is hard for MLIPs" is the wrong reading. The
+distinction is what holds the structure together **in the direction that
+fails**:
+
+| system | type | cohesion where it matters | result |
+|---|---|---|---|
+| MOF-5 | 3D framework | coordination bonds in every direction | **+0.32%** |
+| Cu(acac)₂ | molecular crystal | van der Waals between layers | +8.5-11.5%, all models |
+
+MOF-5 is an extended net -- Zn₄O clusters bridged by terephthalate, bonded
+throughout. Cu(acac)₂ is discrete molecules stacked by dispersion. The models
+are accurate on what resembles their training corpus (MPtrj: entirely extended
+inorganic crystals) and inaccurate where cohesion is van der Waals.
+
+**Practical consequence: MOF frameworks are within reach of current universal
+MLIPs; molecular coordination crystals are not.** That is a constraint on
+sub-project 2, since CSP on molecular crystals depends on exactly the packing
+energies these models get wrong.
+
+## A symmetry note for frameworks
+
+The relaxation reported `Fm-3m (225) -> P1 (1)`. That is tolerance, not
+physics: the cell stayed cubic to five decimals and atoms had moved 0.265 Å max
+(0.092 Å mean) off their Wyckoff positions during an unconverged relaxation.
+At `symprec=0.05` it is still Fm-3m. The default 1e-3 is tight for a 424-atom
+framework. Re-check at a looser symprec before concluding anything, and
+consider `fix_symmetry=True` for frameworks.

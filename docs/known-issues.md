@@ -4,7 +4,7 @@ Findings raised during development and deliberately deferred. Every one was
 verified by measurement, not speculation. Nothing here blocks ordinary use of
 the Python API; read §1 before quoting any number from this tool.
 
-Last updated 2026-08-26, after the first tier-3 validation with a real MLIP.
+Last updated 2026-08-27, after four models, four structures, and a defect sweep.
 
 ## 1. Read this before trusting a number
 
@@ -86,25 +86,22 @@ absolute references. Nothing in the code enforces this.
 
 ## 2. Deferred — worth doing before heavy use
 
+Ten items from this list were fixed on 2026-08-27 after real MLIP use exposed
+them (orb-v3's broken factory, scalar buffering, the cell-shape guard, the
+chelate false positive, guard-mode validation, `relax()` warnings, the JSON
+null bug, the empty-trajectory crash, the `lattice.py` docstring, and two test
+hygiene issues). What remains:
+
 | Area | Issue |
 |---|---|
-| `analysis/lattice.py` | Docstring claims the plateau branch protects lengths 32–63; it is structurally unreachable there (only one level clears the 32-block floor), so the conservative fallback always runs. The number is fine — mean 1.09×, max 1.60× on white noise — but the stated mechanism is wrong. |
-| `relax.py` | Silently discards `engine.warnings`. Wiring `check_scalars` in made the warn-only `skew` guard reachable, but `relax()` has no run directory and `RunResult` has no warnings field, so a skewed cell produces no signal at all. |
-| `validation/harness.py` | `_cell_err_pct` reports angle deviation now, but a model 40% off in volume trips `volume_drift` during relax and the harness stops quantifying it — the worst models score as `failed` rather than "wrong by X%". |
-| `validation/harness.py:209` | Stores the string `"None"` rather than JSON `null` for a `RunFailure` without a run directory. |
-| `dynamics.py` | `md()` re-wraps positions at entry, so a chained restart loses unwrapping across the seam. Matters for cross-segment MSD — which sub-project 4 (transport) is specified to consume. |
+| `dynamics.py` | `md()` re-wraps positions at entry, so a chained restart loses unwrapping across the seam. Matters for cross-segment MSD — which sub-project 4 (transport) is specified to consume, and which `thermal_expansion` already exercises by chaining temperature points. The highest-value remaining item. |
+| `validation/harness.py` | A model badly wrong in volume trips `volume_drift` during relax, so the harness records `failed` rather than quantifying how wrong. The worst models are the ones you most want a number for. |
 | `dynamics.py` | An entry-check `RunFailure` has `run_dir=None` while the README says a run directory is always created. |
-| `dynamics.py` | A walltime stop before the first sampled frame gives `n_frames == 0`; `last_atoms()` then raises `IndexError` and `density()`/`export()` fail. A walltime stop during warmup returns `(nan, nan)` while `summary` says `completed`. |
-| `dynamics.py` | Scalars are buffered at `flush_every=1000` rows, so a 1000-step run writes nothing to `scalars.csv` until it ends. With EMT that is seconds; with an MLIP at ~7 s/step it is two hours of no progress visibility, and `frames.traj` (which flushes per write) is the only way to watch a run. The buffer should scale with step cost or flush on a time interval, not a row count. |
-| `guards.py` | **No guard watches cell *shape* at constant volume.** `volume_drift` checks V/V0 and `skew` checks angles, but a cell where one axis grows while another shrinks to compensate passes both. Observed live 2026-08-26: Cu(acac)2 + D3 at 190 K held V/V0 within 0.3% while the b-axis climbed monotonically 4.690 -> 4.928 A (+5.1% over experiment) with no guard reaction. A cell-shape guard on axis-length ratios versus the reference would catch it; the volumetric check structurally cannot. |
-| `guards.py` | **The coordination guard false-positives on chelating ligands.** It counts every metal-nonmetal contact within `1.25*(r_i + r_j)`, but covalent radii make the Cu-C threshold (2.600 A) *wider* than Cu-O (2.475 A), even though a real Cu-C bond is no longer than Cu-O. Chelate ring carbons are geometrically forced ~2.75-2.85 A from the metal, so they sit just outside a threshold they can cross on thermal fluctuation. Observed 2026-08-26: mattersim+D3 on Cu(acac)2 tripped `coordination 4 -> 5` at step 300 on a ring **carbon at 2.576 A** -- 0.024 A inside the cutoff -- while all four donor oxygens were unchanged at 1.88-1.99 A. The metal was still square-planar 4-coordinate in every chemical sense. This affects most coordination chemistry: acac, en, EDTA, porphyrins, and MOF carboxylates are all chelates. Fix options: element-aware cutoffs rather than a single multiplicative factor; restricting the count to plausible donor elements (but organometallics have genuine M-C bonds); or a tighter factor for carbon specifically. Note the error is in the SAFE direction -- it stopped a run rather than passing a wrong number. |
+| `dynamics.py` | A walltime stop during warmup returns `(nan, nan)` while `summary` says `completed`. (The related `n_frames == 0` crash in `last_atoms()` is fixed — it now raises a readable error.) |
 | `structure.py` | `ensure_min_image` returns the input object when the cell is already large enough but a fresh object otherwise — aliasing inconsistency for direct callers. |
-| `guards.py` | `_mode` treats any unrecognised mode string as `fail`. Fails safe, but silently ignores the caller's intent. |
 | `guards.py` | `_ref_coord` is keyed by index into the reference structure and compared against indices in the current one; unreachable at fixed composition, but the `current is None` branch exists precisely because composition can change. |
-| `models.py` | No test validates the `requires`/`distribution` strings against real package names. All five are correct today; a future typo would go undetected. |
-| tests | `tests/test_models.py` registers three fake models into the global `MODELS` dict without teardown, leaking them for the rest of the session. Survives only on alphabetical file ordering. |
-| tests | Harness tests create `runs/` directories in the working directory rather than a tmp path. |
-| `dynamics.py` | `_npt_user_view` recomputes energy/forces/stress each logged step, relying on the calculator's result cache. Free with EMT; measure before the first real MLIP run — a cache miss would be a 2–4× slowdown on runs already expected to take hours. |
+| `models.py` | `verify_model()` and `xtal info --verify` now catch a broken factory, but nothing runs them automatically — a CI job or a periodic check would have caught orb-v3's dead factory years earlier. |
+| `dynamics.py` | `_npt_user_view` recomputes energy/forces/stress each logged step, relying on the calculator's result cache. Now measurable with real MLIPs installed — worth timing before a long production run. |
 | `ase.md.npt.NPT` | Deprecated upstream; emits a `FutureWarning` on every NPT run, which is the default ensemble. |
 
 ## 3. Accepted limitations

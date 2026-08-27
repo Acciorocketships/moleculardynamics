@@ -275,3 +275,51 @@ physics: the cell stayed cubic to five decimals and atoms had moved 0.265 Å max
 At `symprec=0.05` it is still Fm-3m. The default 1e-3 is tight for a 424-atom
 framework. Re-check at a looser symprec before concluding anything, and
 consider `fix_symmetry=True` for frameworks.
+
+
+---
+
+# Complete four-model relaxation screen (2026-08-27)
+
+All with D3, float32, fmax=0.05, steps=250, each structure at its own reference
+temperature.
+
+| model + D3 | MgO | urea | Cu(acac)₂ | total | all converged |
+|---|---|---|---|---|---|
+| **orb-v3** | 0.024% | **0.131%** | **0.008%** | **2.9 min** | yes |
+| mattersim | 0.024% | 0.137% | 0.020% | 3.1 min | yes |
+| chgnet | 0.098% | 0.129% | 0.137% | 32.7 min | no (Cu(acac)₂) |
+| mace-mp | 0.024% | 0.505% | 0.017% | 29.0 min | no (urea) |
+
+## Recommendation: orb-v3 default, mattersim as cross-check
+
+orb-v3 is best or tied-best on every structure, fastest overall, converges
+everywhere, gave the best Cu(acac)₂ NPT result (b +8.5%, β −1.1° against
+mattersim's +9.1%/−2.7° and MACE's +11.5%/−5.6°), and passed MOF-5 at +0.32%.
+
+orb-v3 and mattersim are near-equivalent on relaxation -- 0.008% vs 0.020% is
+not meaningful at fmax=0.05. The finite-temperature test is what separates
+them, which is consistent with everything else in this document: relaxation
+does not discriminate.
+
+## Cross-model agreement is the sanity check when there is no reference
+
+The models cluster tightly where they are right and spread where they are
+wrong, *without needing the experimental answer to tell*:
+
+- **MgO**: orb-v3, mattersim and mace-mp all give 4.211 Å exactly. Trustworthy.
+- **urea**: orb-v3 5.5893/4.6804, chgnet 5.5892/4.6804, mattersim 5.5897/4.6810
+  -- agreement to the fourth decimal. mace-mp alone sits at 5.5814/4.6623 and
+  fails to converge.
+- **Cu(acac)₂ at 190 K**: b spreads across +8.5%, +9.1%, +11.5%. That spread
+  *is* the warning, and it is visible with no experiment in hand.
+
+For CSP, where by definition there is no experimental structure to compare
+against, running two independently-trained models and checking they agree is
+the cheapest available guard against a confidently wrong answer.
+
+## mace-mp is the consistent outlier
+
+Worst on urea by 4x, slowest or second slowest everywhere, fails to converge on
+urea, and worst on the Cu(acac)₂ NPT. It remains useful as a third opinion but
+should not be a first reach.

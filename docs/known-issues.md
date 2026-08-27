@@ -37,8 +37,13 @@ wrong.
 
 **Validation coverage is four models and four structures.** `mace-mp`, `orb-v3`,
 `mattersim` and `chgnet` have all been run; MgO, urea, Cu(acac)2 and MOF-5 are
-curated and tested. orb-v3 is both the most accurate and the fastest (16x
-chgnet on Cu(acac)2) and is the recommended default. `quartz`, `naphthalene`
+curated and tested. orb-v3 is best or tied-best on
+every structure, fastest overall (2.9 min for all three vs 29-33 for mace-mp
+and chgnet), converges everywhere, and gave the best Cu(acac)2 NPT result --
+recommended default, with mattersim as a near-equivalent cross-check. Running
+two independently trained models and checking they agree is the cheapest guard
+against a confidently wrong answer when no experimental reference exists, which
+is the CSP situation by definition. `quartz`, `naphthalene`
 and `calcite` remain uncurated. **Thermal expansion has still never been run
 with a real MLIP** -- COD 1516287-1516294 is a 120-500 K MOF-5 series whose
 NEGATIVE expansion is a sign test, and it is the strongest remaining

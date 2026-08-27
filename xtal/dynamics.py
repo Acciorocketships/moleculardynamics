@@ -87,7 +87,7 @@ class _Logger:
 
     def __init__(self, run_dir: RunDir, engine: GuardEngine, atoms, *,
                  timestep_fs, sample_interval, save_velocities, user_view,
-                 deadline, flush_every=1000):
+                 deadline, flush_every=1000, flush_seconds=10.0):
         self.rd = run_dir
         self.engine = engine
         self.atoms = atoms
@@ -99,12 +99,19 @@ class _Logger:
         self.stage = 0
         self.buffer: list[str] = []
         self.flush_every = flush_every
+        # Also flush on wall-clock, not just row count. With EMT, 1000 rows is
+        # seconds; with an MLIP at ~7 s/step it is two hours during which
+        # scalars.csv stays empty and there is no way to watch a run except
+        # frames.traj. Measured on a real Cu(acac)2 run 2026-08-26.
+        self.flush_seconds = flush_seconds
+        self._last_flush = time.monotonic()
         self.save_velocities = save_velocities
         self.traj = ase.io.Trajectory(run_dir.frames_traj, "w")
         with open(run_dir.scalars_csv, "w") as fh:
             fh.write(",".join(SCALAR_FIELDS) + "\n")
 
     def flush(self):
+        self._last_flush = time.monotonic()
         if self.buffer:
             with open(self.rd.scalars_csv, "a") as fh:
                 fh.writelines(self.buffer)
@@ -152,7 +159,9 @@ class _Logger:
         # CSV header positionally, so column order is a hard contract, not
         # an accident of dict insertion order.
         self.buffer.append(",".join(f"{row[k]:.10g}" for k in SCALAR_FIELDS) + "\n")
-        if len(self.buffer) >= self.flush_every:
+        now = time.monotonic()
+        if (len(self.buffer) >= self.flush_every
+                or now - self._last_flush >= self.flush_seconds):
             self.flush()
 
         trip = self.engine.check_scalars(self.step, row)

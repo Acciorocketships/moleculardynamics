@@ -185,4 +185,5 @@ def relax(x, model: str, *, fmax: float = 0.01, steps: int = 1000,
         steps=opt.nsteps,
         spacegroup_before=sg_before,
         spacegroup_after=sg_after,
-        provenance=provenance)
+        provenance=provenance,
+        warnings=tuple(engine.warnings))

@@ -1,4 +1,5 @@
 import json
+import pytest
 import numpy as np
 import ase.io
 from ase.build import bulk
@@ -76,3 +77,15 @@ def test_density(tmp_path):
     rd, _ = synth_run(tmp_path)
     mean, err = Trajectory(rd).density()
     assert 8.5 < mean < 9.2  # Cu ~8.9 g/cm3
+
+
+def test_last_atoms_on_empty_trajectory_is_readable(tmp_path):
+    """A walltime stop before the first sampled frame used to give a bare
+    IndexError from deep inside ase.io. Found by running slow MLIPs, where a
+    walltime budget is a first-class feature rather than a corner case."""
+    import ase.io as _aseio
+    rd = RunDir.create("empty", base=tmp_path / "runs")
+    with _aseio.Trajectory(rd.frames_traj, "w"):
+        pass                                   # zero frames, valid file
+    with pytest.raises(ValueError, match="contains no frames"):
+        Trajectory(rd).last_atoms()

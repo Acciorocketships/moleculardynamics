@@ -347,3 +347,21 @@ def test_final_check_wiring_uses_persistence_override_only_on_final_call(monkeyp
     assert final_call[1] == 1, f"final check_frame call must override persistence to 1, got {calls}"
     assert all(p is None for _, p in periodic_calls), \
         f"only the guaranteed final check should override persistence, got {calls}"
+
+
+def test_relax_surfaces_warn_mode_guard_messages(cu):
+    """relax() has no run directory, so a warn-mode guard trip had nowhere to
+    go and vanished. RunResult.warnings is its events.log."""
+    from xtal.guards import GuardConfig
+    # cell_shape is unarmed in relax(); use skew, which check_scalars reaches
+    # and which is warn-by-default, forced to fire with an impossible window.
+    r = relax(rattled(cu), "emt", steps=3,
+              guard_config=GuardConfig(skew_low=90.5, skew_high=140.0))
+    assert r.ok                                  # warn must not fail the run
+    assert isinstance(r.warnings, tuple)
+    assert any("skew" in w for w in r.warnings), r.warnings
+
+
+def test_relax_warnings_empty_on_a_clean_run(cu):
+    r = relax(rattled(cu), "emt", steps=5)
+    assert r.ok and r.warnings == ()

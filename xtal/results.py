@@ -191,6 +191,13 @@ class RunResult:
     spacegroup_before: str
     spacegroup_after: str
     provenance: Provenance
+    # Warn-mode guard messages raised during the run. relax() used to drop
+    # these on the floor: wiring check_scalars in made the warn-only `skew`
+    # guard reachable there, but relax() has no run directory to log to and
+    # RunResult had nowhere to put them, so a skewed cell produced no signal
+    # at all. md() writes its warnings to events.log; this is relax()'s
+    # equivalent.
+    warnings: tuple = ()
 
     @property
     def ok(self) -> bool:
@@ -307,7 +314,21 @@ class Trajectory:
                 yield atoms
 
     def last_atoms(self) -> Atoms:
+        """The final stored configuration.
+
+        Raises a readable error rather than IndexError when no frame was ever
+        sampled -- reachable when a walltime stop lands before the first
+        sample_interval, which leaves a run that reports `completed` with an
+        empty trajectory.
+        """
         with ase.io.Trajectory(self.run_dir.frames_traj) as t:
+            if len(t) == 0:
+                raise ValueError(
+                    f"{self.run_dir.frames_traj} contains no frames: the run "
+                    f"stopped before the first sampled configuration "
+                    f"(sample_interval was larger than the number of steps "
+                    f"actually taken). Scalars may still be present in "
+                    f"{self.run_dir.scalars_csv}.")
             return t[-1]
 
     def export(self, path) -> None:

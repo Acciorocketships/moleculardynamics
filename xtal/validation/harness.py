@@ -217,8 +217,11 @@ def validate_structure(model: str, entry: ReferenceEntry, *,
         # can be traced to the provenance.json that carries the full
         # parameter set (same pattern as ExpansionResult.run_dirs).
         report["temperature_K"] = temperature
-        report["run_dir"] = str(getattr(out, "run_dir", None)
-                                and out.run_dir.path)
+        # str(None) is the string "None", which lands in JSON as "None"
+        # rather than null and silently poisons any consumer that checks for
+        # a missing run directory.
+        _rd = getattr(out, "run_dir", None)
+        report["run_dir"] = str(_rd.path) if _rd is not None else None
         if isinstance(out, Trajectory):
             stats = out.lattice_parameters()
             means = [stats[k][0] for k in ("a", "b", "c", "alpha", "beta", "gamma")]

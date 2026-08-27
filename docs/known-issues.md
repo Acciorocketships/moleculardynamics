@@ -38,6 +38,18 @@ tested**. Thermal expansion has never been run with a real MLIP.
 crystal that holds from one that does not; not enough for converged
 finite-temperature averages.
 
+**All five models coexist in one environment.** `mace-torch` pins
+`e3nn==0.4.4` and `mattersim` declares `e3nn>=0.5.0`, which pip calls
+unsatisfiable -- but measured 2026-08-27, with e3nn 0.4.4 pinned all five
+factories construct and mattersim reproduces its own MgO result bit-for-bit
+(4.211 A, 0.024%). Its declared floor is conservative rather than enforced on
+the paths this engine uses. Caveat: that is verification on one structure, not
+proof mattersim is correct under 0.4.4 everywhere. If you see anything odd from
+mattersim, check e3nn first. Run `xtal info --verify` after any dependency
+change -- installing the other models once silently upgraded torch 2.11 -> 2.13
+and left MACE unable to load its own checkpoint, while `available_models()`
+still reported it available.
+
 **Apple GPU (MPS) does not work** with `mace-torch` 0.3.16: its checkpoint
 holds float64 tensors and it loads directly to the target device. Upstream
 issue. Use CPU; float32 is 1.75x faster than float64 with indistinguishable

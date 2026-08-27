@@ -11,7 +11,15 @@ dependencies = ["ase>=3.24", "numpy", "spglib", "pymatgen"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-mace = ["mace-torch"]
+# mace-torch pins e3nn==0.4.4 exactly; mattersim DECLARES e3nn>=0.5.0.
+# pip calls that unsatisfiable, but measured 2026-08-27: with e3nn 0.4.4
+# pinned, all five factories construct AND mattersim reproduces its own
+# MgO result bit-for-bit (4.211 A, 0.024% err) -- its declared floor is
+# conservative, not enforced on the paths this engine uses. Pinning here
+# so a later resolver run cannot silently break MACE again, which is
+# exactly what happened when orb/mattersim/chgnet were first installed
+# (torch 2.11 -> 2.13, e3nn -> 0.6.0, MACE unable to load its checkpoint).
+mace = ["mace-torch", "e3nn==0.4.4"]
 chgnet = ["chgnet"]
 orb = ["orb-models"]
 mattersim = ["mattersim"]

@@ -112,6 +112,14 @@ absolute references. Nothing in the code enforces this.
   fixture (14.4/15.1/15.8 Å at 87/94/97°) relaxed c by 5.0% under NPT and the
   guard fired correctly. Relax before running MD -- the documented workflow --
   or loosen `cell_shape` for a deliberately-strained start.
+- **Symmetry loss after relaxing a large framework is usually tolerance, not
+  physics.** `spacegroup_of` uses `symprec=1e-3`, which is tight for a big
+  unconverged structure. Measured 2026-08-27: MOF-5 (424 atoms) relaxed with
+  orb-v3+D3 reported `Fm-3m (225) -> P1 (1)`, but the cell stayed cubic to five
+  decimals and atoms had drifted only 0.265 A max (0.092 A mean) off their
+  Wyckoff positions -- at `symprec=0.05` it is still Fm-3m. Before concluding
+  the structure changed, re-check at a looser symprec, and consider
+  `relax(..., fix_symmetry=True)` for framework materials.
 - **`relax()` writes nothing to disk** — no run directory, no `provenance.json`.
   It returns a `Provenance` object you can inspect or `.write(path)` yourself.
 - **The energy-jump guard is unarmed during relaxation.** An optimiser's energy

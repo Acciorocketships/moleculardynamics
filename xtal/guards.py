@@ -42,6 +42,21 @@ class GuardConfig:
     skew_low: float = 40.0              # degrees
     skew_high: float = 140.0
     coordination_factor: float = 1.25   # x sum covalent radii = bonded
+    #: Absolute tolerance (Å) added to the covalent-radius sum for the
+    #: COORDINATION guard specifically. A multiplicative factor systematically
+    #: over-rewards larger-radius elements: 1.25x gives Cu-C a 0.650 Å window
+    #: against Cu-O's 0.525 Å, even though a real Cu-C bond (~1.95 Å) is no
+    #: longer than Cu-O. Chelate ring carbons are geometrically forced
+    #: 2.75-2.85 Å from the metal and can cross that wider window on thermal
+    #: motion. Measured 2026-08-26: mattersim+D3 on Cu(acac)2 tripped
+    #: `coordination 4 -> 5` on a ring carbon at 2.576 Å -- 0.024 Å inside the
+    #: 2.600 Å multiplicative cutoff -- while all four donor oxygens sat
+    #: unchanged at 1.88-1.99 Å. An additive tolerance gives Cu-C 2.530 Å
+    #: (excludes the ring carbon) and Cu-O 2.430 Å (keeps every donor), with
+    #: >= 0.38 Å of margin on every real metal-ligand bond checked.
+    #: coordination_factor is retained for structure._check_hydrogens, whose
+    #: C-C/C-H criterion the multiplicative form suits fine.
+    coordination_tolerance: float = 0.45
     # Fractional change in any single cell VECTOR LENGTH vs the post-warmup
     # reference. Distinct from volume_drift: a cell where one axis grows while
     # another shrinks holds V/V0 near 1.0 and passes the volumetric check
@@ -251,7 +266,11 @@ class GuardEngine:
         if not metals:
             return {}
         is_metal = np.array([s in METALS for s in atoms.get_chemical_symbols()])
-        cutoffs = self.cfg.coordination_factor * covalent_radii[atoms.numbers]
+        # Additive, not multiplicative -- see GuardConfig.coordination_tolerance.
+        # ase.neighborlist sums the per-atom values, so half the
+        # tolerance each gives (r_i + r_j) + tolerance for the pair.
+        cutoffs = (covalent_radii[atoms.numbers]
+                   + 0.5 * self.cfg.coordination_tolerance)
         ii, jj = neighbor_list("ij", atoms, cutoffs)
         ligand_bond = is_metal[ii] & ~is_metal[jj]      # metal <-> non-metal only
         counts = np.bincount(ii[ligand_bond], minlength=len(atoms))

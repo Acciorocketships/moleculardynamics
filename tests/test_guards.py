@@ -466,3 +466,46 @@ def test_valid_guard_modes_are_accepted(cu):
     for mode in ("fail", "warn", "off"):
         GuardEngine(GuardConfig(modes={"com_drift": mode}),
                     cutoff=1.0, temperature_K=300.0, atoms0=cu)
+
+
+# -- coordination_tolerance: found by running mattersim+D3 on Cu(acac)2. The
+# multiplicative 1.25x criterion gives Cu-C a 0.650 A window against Cu-O's
+# 0.525 A, even though a real Cu-C bond is no longer than Cu-O. Chelate ring
+# carbons sit 2.75-2.85 A out and crossed it on thermal motion, tripping
+# `coordination 4 -> 5` on a ring carbon at 2.576 A while all four donor
+# oxygens were unchanged. Chelates are most of coordination chemistry.
+def _cu_o4_plus_ring_carbon(c_distance):
+    """Square-planar CuO4 with one carbon at a chosen distance."""
+    from ase import Atoms
+    pos = [(0, 0, 0), (1.95, 0, 0), (-1.95, 0, 0), (0, 1.95, 0), (0, -1.95, 0),
+           (0, 0, c_distance)]
+    return Atoms("CuOOOO C".replace(" ", ""), positions=pos,
+                 cell=[24, 24, 24], pbc=True)
+
+
+def test_coordination_ignores_a_chelate_ring_carbon_at_realistic_distance(cu):
+    """A ring carbon at 2.576 A -- the exact observed distance -- must not
+    count. Under the old 1.25x criterion (Cu-C cutoff 2.600 A) it did."""
+    from ase.data import covalent_radii
+    from ase.neighborlist import neighbor_list
+    cfg = GuardConfig()
+    at = _cu_o4_plus_ring_carbon(2.576)
+    cut = covalent_radii[at.numbers] + 0.5 * cfg.coordination_tolerance
+    ii, jj = neighbor_list("ij", at, cut)
+    sym = at.get_chemical_symbols()
+    assert sum(1 for k in range(len(ii))
+               if ii[k] == 0 and sym[jj[k]] not in METALS) == 4
+
+
+def test_coordination_still_catches_a_genuine_ligand_loss(cu):
+    """The fix must not disarm the guard: pull a donor oxygen away and the
+    count must drop."""
+    at = _cu_o4_plus_ring_carbon(2.576)
+    eng = GuardEngine(GuardConfig(coordination_persistence=1),
+                      cutoff=1.0, temperature_K=190.0, atoms0=at)
+    assert eng.check_frame(1, at) is None
+    moved = at.copy()
+    moved.positions[1] = (7.0, 0, 0)          # one donor O leaves
+    trip = eng.check_frame(2, moved)
+    assert trip is not None and trip.guard == "coordination"
+    assert "4 -> 3" in trip.message

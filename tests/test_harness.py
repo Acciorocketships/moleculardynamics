@@ -5,6 +5,20 @@ from xtal.validation.references import REFERENCES, get_references, load_referenc
 from xtal.validation.harness import validate_structure, merge_scorecard, run_validation
 
 
+
+@pytest.fixture(autouse=True)
+def _runs_in_tmp(tmp_path, monkeypatch):
+    """Keep run directories out of the repo.
+
+    validate_structure() -> md() creates runs/<name>-<timestamp>/ relative to
+    the working directory. These tests passed tmp_path for `out_dir` (the
+    scorecard) but never chdir'd, so every MD run left a directory in the repo
+    root -- 156 of them by 2026-08-27. Gitignored, so harmless, but noise that
+    grows every run.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 def test_reference_set_shape():
     names = {e.name for e in REFERENCES}
     assert {"mgo", "quartz", "urea", "naphthalene", "calcite", "mof5",
